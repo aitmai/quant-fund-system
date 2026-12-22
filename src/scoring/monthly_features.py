@@ -17,10 +17,12 @@ stay stable across training and inference. Change it only by retraining
 immediately after.
 """
 
-from datetime import date
-from typing import Optional
+from datetime import date, timedelta
+from typing import List, Optional
 
 import pandas as pd
+
+from src.scoring.compute_labels import HORIZON_TRADING_DAYS
 
 FEATURE_COLUMNS = ["momentum_z", "quality_z", "value_z", "lowvol_z"]
 
@@ -31,6 +33,49 @@ FEATURE_COLUMNS = ["momentum_z", "quality_z", "value_z", "lowvol_z"]
 # not the same computation, so an independent constant avoids implying
 # a tighter coupling than actually exists.
 MONTHLY_TOP_DECILE_THRESHOLD = 0.90
+
+
+def label_cutoff_date(trading_days: List[date], horizon: int) -> date:
+    """Earliest score_date whose forward label was NOT yet knowable.
+
+    trading_days: the market's trading days up to and including
+    as_of_date, sorted ascending. A label for score_date starts at the
+    last trading day at-or-before score_date and ends `horizon` trading
+    days later (same convention as compute_labels._forward_return_for_ticker).
+    That end day is on or before as_of_date only if score_date falls
+    strictly before trading_days[-horizon] — so callers keep labels with
+    score_date < the returned date.
+
+    With fewer than `horizon` trading days of history, no label can have
+    concluded yet: returns date.min, which filters everything out.
+    """
+    if horizon <= 0:
+        raise ValueError("horizon must be a positive number of trading days")
+    if len(trading_days) < horizon:
+        return date.min
+    return trading_days[-horizon]
+
+
+def _fetch_trading_days(conn, as_of_date: date, horizon: int) -> List[date]:
+    """The last `horizon` trading days up to as_of_date, ascending.
+
+    Uses price_history's distinct dates as the market calendar. The
+    lower date bound only keeps the scan small: `horizon` trading days
+    always fit in horizon * 2 + 30 calendar days, holidays included.
+    """
+    lower_bound = as_of_date - timedelta(days=horizon * 2 + 30)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT date FROM price_history
+            WHERE date <= %s AND date >= %s
+            ORDER BY date DESC
+            LIMIT %s
+            """,
+            (as_of_date, lower_bound, horizon),
+        )
+        rows = cur.fetchall()
+    return sorted(r[0] for r in rows)
 
 
 def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
@@ -70,7 +115,12 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
     return pd.DataFrame(rows, columns=colnames)
 
 
-def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
+def fetch_monthly_labels(
+    conn,
+    as_of_date: date,
+    months_back: Optional[int] = None,
+    horizon: int = HORIZON_TRADING_DAYS,
+) -> pd.DataFrame:
     """Aggregate training_labels into one row per (ticker, month): the
     mean forward_return_pct within that month, then re-derive a monthly
     top-decile label by ranking that mean CROSS-SECTIONALLY within each
@@ -82,16 +132,32 @@ def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = No
     same "relative to peers that period" definition compute_labels.py
     uses, just applied at the coarser grain this model trains on.
 
+    Point-in-time rule: only labels whose forward window had already
+    CONCLUDED by as_of_date are used. training_labels is filled with
+    price history up to the day compute_labels.py ran, so filtering on
+    score_date <= as_of_date alone is not enough — when training with a
+    past --as-of-date (backtest / walk-forward), a score_date a week
+    before as_of_date would carry a 21-trading-day return that ends
+    weeks AFTER as_of_date, i.e. information the model could not have
+    had on that day.
+
+    Only rows for `horizon` are read, so labels computed with a
+    different LABEL_HORIZON_TRADING_DAYS never get averaged together.
+
     Returns columns: ticker, month, forward_return_pct (monthly mean),
     outperform_label (0/1, recomputed at monthly grain).
     """
+    cutoff = label_cutoff_date(_fetch_trading_days(conn, as_of_date, horizon), horizon)
+
     query = """
         SELECT ticker, date_trunc('month', score_date)::date AS month,
                AVG(forward_return_pct) AS forward_return_pct
         FROM training_labels
         WHERE score_date <= %s
+          AND score_date < %s
+          AND horizon_trading_days = %s
     """
-    params = [as_of_date]
+    params = [as_of_date, cutoff, horizon]
     if months_back is not None:
         query += " AND score_date >= (date_trunc('month', %s::date) - make_interval(months => %s))"
         params.extend([as_of_date, months_back])
