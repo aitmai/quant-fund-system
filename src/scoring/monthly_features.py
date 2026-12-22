@@ -33,10 +33,69 @@ FEATURE_COLUMNS = ["momentum_z", "quality_z", "value_z", "lowvol_z"]
 MONTHLY_TOP_DECILE_THRESHOLD = 0.90
 
 
+def latest_run_per_score_date(weekly: pd.DataFrame) -> pd.DataFrame:
+    """One row per (ticker, score_date): the one written by the most
+    recent scoring run for that date.
+
+    factor_scores' PRIMARY KEY is (ticker, score_date, run_id) — every
+    run is kept as its own row on purpose, for audit history. A date
+    scored more than once (a manual re-run after a data fix, a backfill
+    covering a date the cron also scored) therefore has several rows per
+    ticker. Averaging them all, as this module used to, does two wrong
+    things at once: that date counts double or triple in the monthly
+    mean, and the superseded values — the ones the re-run existed to
+    replace — still feed the model. src/gui/queries.py's
+    get_latest_factor_scores() had the same problem and the same cure.
+
+    weekly columns: ticker, score_date, run_id, run_started_at, plus the
+    feature columns. "Most recent" is job_runs.start_time, since run_id
+    is a random UUID and sorts in no useful order. A row whose run has no
+    job_runs entry (run_factor_scoring.run() called without a JobRun) has
+    no start time and loses to any row that has one; remaining ties go to
+    the larger run_id, so the choice is at least the same on every call.
+    """
+    if weekly.empty:
+        return weekly
+    ordered = weekly.sort_values(
+        ["ticker", "score_date", "run_started_at", "run_id"],
+        ascending=[True, True, False, False],
+        na_position="last",
+    )
+    return ordered.drop_duplicates(subset=["ticker", "score_date"], keep="first").reset_index(drop=True)
+
+
+def monthly_features_from_weekly(weekly: pd.DataFrame) -> pd.DataFrame:
+    """Pure half of fetch_monthly_features(): raw factor_scores rows in,
+    one row per (ticker, month) out — each feature the mean of that
+    ticker's z-scores over the month's score dates, each score date
+    counted once (see latest_run_per_score_date).
+
+    A NULL z-score is left out of that factor's mean, never counted as 0;
+    a ticker with no value for a factor all month gets NaN for it, which
+    training's imputer then handles. Same "missing is not zero" rule as
+    zscore.py.
+    """
+    columns = ["ticker", "month"] + FEATURE_COLUMNS
+    if weekly.empty:
+        return pd.DataFrame(columns=columns)
+
+    latest = latest_run_per_score_date(weekly).copy()
+    # NUMERIC comes back from psycopg2 as Decimal and NULL as None, in an
+    # object column — cast before averaging (same boundary cast as
+    # data_fetch.fetch_price_panel).
+    for column in FEATURE_COLUMNS:
+        latest[column] = pd.to_numeric(latest[column], errors="coerce").astype(float)
+    latest["month"] = latest["score_date"].map(lambda d: d.replace(day=1))
+
+    monthly = latest.groupby(["ticker", "month"], as_index=False)[FEATURE_COLUMNS].mean()
+    return monthly.sort_values(["month", "ticker"]).reset_index(drop=True)[columns]
+
+
 def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
     """Aggregate factor_scores into one row per (ticker, month): the mean
     of each factor's weekly z-scores within that month, for months up to
-    and including as_of_date's month.
+    and including as_of_date's month. Where a score date was run more
+    than once, only its most recent run is used.
 
     months_back, if given, limits to the trailing N months (a rolling
     window) — pass None for all available history (used by inference,
@@ -46,28 +105,34 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
     Returns columns: ticker, month (first-of-month date), momentum_z,
     quality_z, value_z, lowvol_z — one row per (ticker, month).
     """
+    # LEFT JOIN, not JOIN: a row from a run with no job_runs entry must
+    # still be usable when it is the only one for its date.
     query = """
-        SELECT
-            ticker,
-            date_trunc('month', score_date)::date AS month,
-            AVG(momentum_z) AS momentum_z,
-            AVG(quality_z) AS quality_z,
-            AVG(value_z) AS value_z,
-            AVG(lowvol_z) AS lowvol_z
-        FROM factor_scores
-        WHERE score_date <= %s
+        SELECT fs.ticker, fs.score_date, fs.momentum_z, fs.quality_z,
+               fs.value_z, fs.lowvol_z, fs.run_id,
+               jr.start_time AS run_started_at
+        FROM factor_scores fs
+        LEFT JOIN job_runs jr ON jr.run_id = fs.run_id
+        WHERE fs.score_date <= %s
     """
     params = [as_of_date]
     if months_back is not None:
-        query += " AND score_date >= (date_trunc('month', %s::date) - make_interval(months => %s))"
+        query += " AND fs.score_date >= (date_trunc('month', %s::date) - make_interval(months => %s))"
         params.extend([as_of_date, months_back])
-    query += " GROUP BY ticker, date_trunc('month', score_date) ORDER BY month, ticker"
 
     with conn.cursor() as cur:
         cur.execute(query, params)
         rows = cur.fetchall()
         colnames = [desc[0] for desc in cur.description]
-    return pd.DataFrame(rows, columns=colnames)
+    weekly = pd.DataFrame(rows, columns=colnames)
+
+    superseded = len(weekly) - len(latest_run_per_score_date(weekly))
+    if superseded:
+        print(
+            f"  NOTE: {superseded} of {len(weekly)} factor_scores rows come from a run that a later "
+            f"run of the same score_date replaced; left out of the monthly features."
+        )
+    return monthly_features_from_weekly(weekly)
 
 
 def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
