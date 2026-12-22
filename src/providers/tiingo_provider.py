@@ -15,6 +15,7 @@ from typing import List, Optional
 import requests
 
 from .price_provider_base import PriceBar, PriceProvider, PriceProviderError
+from .price_validator import validate_price_history
 
 TIINGO_BASE_URL = "https://api.tiingo.com/tiingo/daily"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -67,8 +68,10 @@ class TiingoProvider(PriceProvider):
         except ValueError as exc:
             raise PriceProviderError(f"Tiingo returned non-JSON for {ticker}: {exc}", retryable=True)
 
+        raw_count = len(rows) if isinstance(rows, list) else 0
+        rejected_count = 0
         bars = []
-        for row in rows:
+        for row in (rows if isinstance(rows, list) else []):
             try:
                 bars.append(
                     PriceBar(
@@ -82,11 +85,19 @@ class TiingoProvider(PriceProvider):
                         volume=row.get("volume"),
                     )
                 )
-            except (KeyError, ValueError) as exc:
-                # Skip one malformed row rather than failing the whole ticker.
+            except (KeyError, ValueError, TypeError):
+                rejected_count += 1
                 continue
 
-        return bars
+        return validate_price_history(
+            bars=bars,
+            ticker=ticker,
+            start_date=start_date,
+            end_date=end_date,
+            raw_row_count=raw_count,
+            rejected_parse_count=rejected_count,
+            provider_name=self.name,
+        )
 
     def estimate_response_bandwidth_mb(self, num_bars: int) -> float:
         """Rough estimate for the 30-day bandwidth cap tracking in

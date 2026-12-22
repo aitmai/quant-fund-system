@@ -18,6 +18,7 @@ from typing import List, Optional
 import yfinance as yf
 
 from .price_provider_base import PriceBar, PriceProvider, PriceProviderError
+from .price_validator import validate_price_history
 
 # Explicit, not relying on yfinance's own default (which has varied across
 # versions and isn't guaranteed for the pinned 0.2.40). Without this, a
@@ -62,6 +63,8 @@ class YFinanceProvider(PriceProvider):
                 retryable=True,
             )
 
+        raw_count = len(df)
+        rejected_count = 0
         bars = []
         for idx, row in df.iterrows():
             try:
@@ -78,9 +81,18 @@ class YFinanceProvider(PriceProvider):
                     )
                 )
             except (KeyError, ValueError, TypeError):
+                rejected_count += 1
                 continue
 
-        return bars
+        return validate_price_history(
+            bars=bars,
+            ticker=ticker,
+            start_date=start_date,
+            end_date=end_date,
+            raw_row_count=raw_count,
+            rejected_parse_count=rejected_count,
+            provider_name=self.name,
+        )
 
     def estimate_response_bandwidth_mb(self, num_bars: int) -> float:
         """yfinance has no published bandwidth cap (unlike FMP), so this
