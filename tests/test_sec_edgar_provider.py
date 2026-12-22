@@ -73,7 +73,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_computes_roe_from_net_income_and_equity(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
         )
         rows = self.provider.fetch_fundamentals("TEST", "0000320193")
@@ -93,10 +93,10 @@ class TestSECEdgarProvider(unittest.TestCase):
         mock_fetch.return_value = _fake_company_facts(
             net_income=[
                 ("2005-01-01", "2005-12-31", 1000000),   # old period: no price data this far back
-                ("2025-10-01", "2025-12-31", 1000000),   # recent period: has price, but no liabilities
+                ("2025-01-01", "2025-12-31", 1000000),   # recent period: has price, but no liabilities
             ],
             equity=[("2005-12-31", 10000000), ("2025-12-31", 10000000)],
-            op_income=[("2005-01-01", "2005-12-31", 1200000), ("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2005-01-01", "2005-12-31", 1200000), ("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2005-12-31", 1000), ("2025-12-31", 1000)],
             # liabilities deliberately omitted entirely -> every period
             # that DOES get a market cap will still fail on "no_liabilities"
@@ -122,7 +122,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_computes_debt_equity_from_liabilities_and_equity(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 5000000)],
         )
@@ -140,14 +140,14 @@ class TestSECEdgarProvider(unittest.TestCase):
         # is why debt_equity worked but ev_ebitda/fcf_yield failed
         # universally with no company-specific pattern.
         facts = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
             shares=[("2025-12-31", 1000)],
         )
         # op_income tagged a couple days off from net_income's end date
         facts["facts"]["us-gaap"]["OperatingIncomeLoss"] = {
-            "units": {"USD": [{"start": "2025-10-02", "end": "2025-12-30", "val": 1200000}]}
+            "units": {"USD": [{"start": "2025-01-02", "end": "2025-12-30", "val": 1200000}]}
         }
         mock_fetch.return_value = facts
         conn = MagicMock()
@@ -162,7 +162,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_falls_back_to_profit_loss_tag_when_net_income_loss_absent(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 500000)],
+            net_income=[("2025-01-01", "2025-12-31", 500000)],
             equity=[("2025-12-31", 5000000)],
             net_income_tag="ProfitLoss",
         )
@@ -174,7 +174,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         # Equity reported a few days before the income statement's period
         # end — common in practice (different filing/tagging dates).
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-28", 10000000)],
         )
         rows = self.provider.fetch_fundamentals("TEST", "0000320193")
@@ -183,7 +183,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_earnings_variance_needs_at_least_two_quarters(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             eps=[("2025-10-01", "2025-12-31", 1.5)],
         )
@@ -215,9 +215,9 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_no_conn_means_ev_ebitda_and_fcf_yield_are_none(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],
         )
         rows = self.provider.fetch_fundamentals("TEST", "0000320193", conn=None)
@@ -227,12 +227,12 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_ev_ebitda_computed_when_conn_provides_price(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
             cash=[("2025-12-31", 500000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
-            depreciation=[("2025-10-01", "2025-12-31", 300000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
+            depreciation=[("2025-01-01", "2025-12-31", 300000)],
             shares=[("2025-12-31", 1000)],
         )
         conn = MagicMock()
@@ -296,7 +296,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     def test_warns_when_field_missing_for_all_periods(self, mock_fetch, mock_print):
         # No liabilities data at all -> debt_equity always None
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
         )
         self.provider.fetch_fundamentals("TEST", "0000320193")
@@ -307,10 +307,10 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_shares_after_report_date_still_enables_market_cap(self, mock_fetch):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2026-01-20", 1000)],  # ~20 days AFTER the report date
         )
         conn = MagicMock()
@@ -328,9 +328,9 @@ class TestSECEdgarProvider(unittest.TestCase):
         # A shares date WAY outside the tolerance window (e.g. from a
         # completely different fiscal year) should NOT be used as a stand-in.
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2023-01-01", 1000)],  # ~3 years away — too far
         )
         conn = MagicMock()
@@ -353,10 +353,10 @@ class TestSECEdgarProvider(unittest.TestCase):
         # one (simulating a quarter with no annual filing) — market cap
         # should still resolve via the merged dict.
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2024-01-31", 5000)],       # sparse: only an OLD annual period
             dei_shares=[("2025-12-31", 1000)],   # rich: covers THIS quarter
         )
@@ -375,10 +375,10 @@ class TestSECEdgarProvider(unittest.TestCase):
         # (a real balance-sheet fact) should win over dei (a cover-page
         # disclosure) — confirms the merge order, not just "a merge happens".
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],      # us-gaap: should win
             dei_shares=[("2025-12-31", 99999)],  # dei: should be overridden
         )
@@ -398,7 +398,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         # Combined `Liabilities` tag absent entirely (confirmed: WMT) —
         # should sum LiabilitiesCurrent + LiabilitiesNoncurrent instead.
         facts = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
         )
         facts["facts"]["us-gaap"]["LiabilitiesCurrent"] = {
@@ -441,7 +441,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         # NetIncome+Interest+Tax+D&A fallback should now compute ev_ebitda
         # successfully instead of giving up.
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             liabilities=[("2025-12-31", 2000000)],
             shares=[("2025-12-31", 1000)],
@@ -492,9 +492,9 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_diagnoses_missing_liabilities_when_market_cap_and_op_income_are_fine(self, mock_fetch, mock_print):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],
             # no liabilities=... passed
         )
@@ -512,7 +512,7 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_diagnoses_missing_operating_cash_flow_when_market_cap_is_fine(self, mock_fetch, mock_print):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
             shares=[("2025-12-31", 1000)],
             # no op_cash_flow=... passed
@@ -530,9 +530,9 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_weighted_average_shares_used_as_last_resort(self, mock_fetch):
         facts = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             liabilities=[("2025-12-31", 2000000)],
             # no shares=... passed under any of the normal tags
         )
@@ -555,9 +555,9 @@ class TestSECEdgarProvider(unittest.TestCase):
         # No shares tag anywhere -> should name that specifically, not
         # leave it ambiguous with a price_history explanation.
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             # no shares=... passed
         )
         conn = MagicMock()
@@ -575,9 +575,9 @@ class TestSECEdgarProvider(unittest.TestCase):
         # Shares ARE present, but price_history has nothing -> should name
         # THAT specifically, not blame missing XBRL data.
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],
         )
         conn = MagicMock()
@@ -594,9 +594,9 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_diagnoses_db_error_distinctly_and_logs_the_exception(self, mock_fetch, mock_print):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],
         )
         conn = MagicMock()
@@ -612,9 +612,9 @@ class TestSECEdgarProvider(unittest.TestCase):
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_no_warning_when_at_least_some_periods_succeed(self, mock_fetch, mock_print):
         mock_fetch.return_value = _fake_company_facts(
-            net_income=[("2025-10-01", "2025-12-31", 1000000)],
+            net_income=[("2025-01-01", "2025-12-31", 1000000)],
             equity=[("2025-12-31", 10000000)],
-            op_income=[("2025-10-01", "2025-12-31", 1200000)],
+            op_income=[("2025-01-01", "2025-12-31", 1200000)],
             shares=[("2025-12-31", 1000)],
         )
         conn = MagicMock()

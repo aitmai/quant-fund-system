@@ -78,7 +78,11 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
     date must not see fundamentals filed after that date. Uses
     `filed_date`, not `report_date`, for that comparison — the date
     numbers were actually KNOWN to the market, not the period they
-    describe."""
+    describe.
+
+    Ordered by report_date, not filed_date: one filing can be the first
+    source for several periods, so filed_date has ties and the newest
+    period must win them."""
     as_of = as_of or date.today()
     with conn:
         with conn.cursor() as cur:
@@ -88,7 +92,7 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
                        fcf_yield, debt_equity, earnings_variance
                 FROM fundamentals
                 WHERE filed_date <= %s
-                ORDER BY ticker, filed_date ASC
+                ORDER BY ticker, report_date ASC
                 """,
                 (as_of,),
             )

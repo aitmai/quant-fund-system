@@ -71,6 +71,11 @@ inconsistent company-to-company. Needs `universe.cik` (SEC's Central
 Index Key), which is captured automatically during S&P 500 universe sync
 from Wikipedia's constituents table — no separate lookup step required.
 
+Income and cash flow figures are trailing twelve months, and each row uses
+only numbers filed by its `filed_date`. Rows stored before this change
+mixed 3, 6, 9 and 12-month figures: re-ingest fundamentals for every
+ticker, then run `scripts/backfill_factor_scores.py` and retrain.
+
 Set `SEC_EDGAR_USER_AGENT` in `.env` (a descriptive string identifying
 who's making requests — SEC's fair-access policy, not optional; requests
 without one commonly get a 403). No other configuration needed.
