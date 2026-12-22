@@ -64,6 +64,17 @@ class AllProvidersUnavailableError(PriceProviderError):
     def __init__(self, message: str):
         super().__init__(message, retryable=True)
 
+class PriceDataIntegrityError(PriceProviderError):
+    """Raised when a provider returns malformed, incomplete, or financially invalid bars.
+
+    Always has retryable=True so fetch_with_fallback() will attempt the alternate
+    provider rather than silently persisting corrupted or gapped price history.
+    """
+
+    def __init__(self, message: str, diagnostic: Optional[object] = None):
+        super().__init__(message, retryable=True)
+        self.diagnostic = diagnostic
+
 
 class PriceProvider(ABC):
     name: str = "base"
