@@ -38,7 +38,7 @@ import bisect
 import os
 import statistics
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Dict, List, Optional
 
 import requests
@@ -47,6 +47,21 @@ from .price_provider_base import FundamentalsRow, PriceProviderError
 
 EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/companyfacts"
 REQUEST_TIMEOUT_SECONDS = 30
+
+# Used only if EDGAR gives no usable `filed` date for a period. 90 days is
+# the longest standard 10-K deadline, so this errs towards "known too late"
+# rather than letting a backtest see a report before it was public.
+FALLBACK_FILING_LAG_DAYS = 90
+
+# How old a figure may be when a period doesn't report it. Three quarters,
+# because some companies break out depreciation or interest only once a year.
+MAX_CARRY_FORWARD_DAYS = 300
+
+# Period lengths in days. Fiscal calendars are not exact: years can be 52 or
+# 53 weeks, and some companies have quarters of 12 or 16-17 weeks (COST).
+_YEAR_DAYS = (350, 380)
+_QUARTER_DAYS = (75, 125)
+_PERIOD_MATCH_TOLERANCE_DAYS = 10
 
 # Candidate XBRL concept tags per target value, tried in order — see
 # module docstring re: inconsistent tagging across companies/taxonomies.
@@ -69,8 +84,17 @@ _DEPRECIATION_TAGS = ("DepreciationDepletionAndAmortization", "DepreciationAmort
 # above — only NetIncome is treated as required.
 _INTEREST_EXPENSE_TAGS = ("InterestExpense", "InterestExpenseDebt", "InterestIncomeExpenseNet")
 _INCOME_TAX_TAGS = ("IncomeTaxExpenseBenefit",)
-_OPERATING_CASH_FLOW_TAGS = ("NetCashProvidedByUsedInOperatingActivities",)
-_CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsForCapitalImprovements")
+_OPERATING_CASH_FLOW_TAGS = (
+    "NetCashProvidedByUsedInOperatingActivities",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations",  # DIS, until 2024
+)
+# PaymentsToAcquireProductiveAssets is the only capex tag HD, PEP, CVX and VZ
+# use. Without it their capex counted as 0, which overstated fcf_yield.
+_CAPEX_TAGS = (
+    "PaymentsToAcquirePropertyPlantAndEquipment",
+    "PaymentsToAcquireProductiveAssets",
+    "PaymentsForCapitalImprovements",
+)
 _EPS_TAGS = ("EarningsPerShareDiluted", "EarningsPerShareBasic")
 _SHARES_OUTSTANDING_TAGS = ("CommonStockSharesOutstanding", "CommonStockSharesIssued")
 # Shares outstanding is often only in the `dei` taxonomy, not `us-gaap`.
@@ -153,26 +177,36 @@ class SECEdgarProvider:
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
         dei = facts.get("facts", {}).get("dei", {})
 
-        net_income_by_period = _collect_duration_facts(us_gaap, _NET_INCOME_TAGS)
-        equity_by_period = _collect_instant_facts(us_gaap, _EQUITY_TAGS)
-        liabilities_by_period = _collect_instant_facts(us_gaap, _LIABILITIES_TAGS)
+        # When each period first became public. Each row is built only from
+        # numbers filed by that date, so later restatements can't leak in.
+        known_on = (
+            _collect_first_filed_dates(us_gaap, _NET_INCOME_TAGS)
+            or _collect_first_filed_dates(us_gaap, _EQUITY_TAGS)
+        )
+
+        # Income and cash flow figures are trailing twelve months (TTM), so
+        # companies are comparable whichever quarter they last reported. EPS
+        # stays quarterly: earnings_variance is defined on quarters.
+        net_income_by_period = _collect_ttm_facts(us_gaap, _NET_INCOME_TAGS, known_on)
+        equity_by_period = _collect_instant_facts(us_gaap, _EQUITY_TAGS, known_on)
+        liabilities_by_period = _collect_instant_facts(us_gaap, _LIABILITIES_TAGS, known_on)
         if not liabilities_by_period:
             # Combined tag missing entirely (confirmed: WMT) — fall back to
             # summing the split current/noncurrent pieces. Only produces a
             # value for dates where at least one side is present; treats
             # a genuinely-missing side as 0 rather than dropping the period,
             # since many balance sheets legitimately have $0 in one of these.
-            current = _collect_instant_facts(us_gaap, _LIABILITIES_CURRENT_TAGS)
-            noncurrent = _collect_instant_facts(us_gaap, _LIABILITIES_NONCURRENT_TAGS)
+            current = _collect_instant_facts(us_gaap, _LIABILITIES_CURRENT_TAGS, known_on)
+            noncurrent = _collect_instant_facts(us_gaap, _LIABILITIES_NONCURRENT_TAGS, known_on)
             liabilities_by_period = _sum_period_dicts(current, noncurrent)
-        cash_by_period = _collect_instant_facts(us_gaap, _CASH_TAGS)
-        operating_income_by_period = _collect_duration_facts(us_gaap, _OPERATING_INCOME_TAGS)
-        depreciation_by_period = _collect_duration_facts(us_gaap, _DEPRECIATION_TAGS)
-        interest_expense_by_period = _collect_duration_facts(us_gaap, _INTEREST_EXPENSE_TAGS)
-        income_tax_by_period = _collect_duration_facts(us_gaap, _INCOME_TAX_TAGS)
-        operating_cash_flow_by_period = _collect_duration_facts(us_gaap, _OPERATING_CASH_FLOW_TAGS)
-        capex_by_period = _collect_duration_facts(us_gaap, _CAPEX_TAGS)
-        eps_by_period = _collect_duration_facts(us_gaap, _EPS_TAGS)
+        cash_by_period = _collect_instant_facts(us_gaap, _CASH_TAGS, known_on)
+        operating_income_by_period = _collect_ttm_facts(us_gaap, _OPERATING_INCOME_TAGS, known_on)
+        depreciation_by_period = _collect_ttm_facts(us_gaap, _DEPRECIATION_TAGS, known_on)
+        interest_expense_by_period = _collect_ttm_facts(us_gaap, _INTEREST_EXPENSE_TAGS, known_on)
+        income_tax_by_period = _collect_ttm_facts(us_gaap, _INCOME_TAX_TAGS, known_on)
+        operating_cash_flow_by_period = _collect_ttm_facts(us_gaap, _OPERATING_CASH_FLOW_TAGS, known_on)
+        capex_by_period = _collect_ttm_facts(us_gaap, _CAPEX_TAGS, known_on)
+        eps_by_period = _collect_quarterly_facts(us_gaap, _EPS_TAGS, known_on)
         # CONFIRMED (2026-07-14, WMT): committing to whichever source is
         # non-empty FIRST silently throws away a better-covered source.
         # WMT's us-gaap:CommonStockSharesOutstanding has data (6 points),
@@ -187,8 +221,8 @@ class SECEdgarProvider:
         # balance-sheet fact) takes precedence over dei's cover-page
         # disclosure, which is why it's merged second (later entries in a
         # dict-merge win).
-        shares_us_gaap = _collect_instant_facts(us_gaap, _SHARES_OUTSTANDING_TAGS)
-        shares_dei = _collect_instant_facts(dei, _SHARES_OUTSTANDING_DEI_TAGS)
+        shares_us_gaap = _collect_instant_facts(us_gaap, _SHARES_OUTSTANDING_TAGS, known_on)
+        shares_dei = _collect_instant_facts(dei, _SHARES_OUTSTANDING_DEI_TAGS, known_on)
         shares_by_period = {**shares_dei, **shares_us_gaap}
         if shares_us_gaap and shares_dei:
             shares_source = "us-gaap+dei (merged)"
@@ -203,12 +237,12 @@ class SECEdgarProvider:
             # a point-in-time count but isn't one. Used only because nothing
             # more precise was found; flagged via shares_source so it's
             # traceable if the resulting market cap looks off.
-            shares_by_period = _collect_duration_facts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)
+            shares_by_period = _collect_duration_facts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS, known_on)
             shares_source = "weighted-average (approximate)"
         if not shares_by_period:
             shares_source = "none found"
 
-        if not net_income_by_period and not equity_by_period and not eps_by_period:
+        if not known_on and not eps_by_period:
             raise PriceProviderError(
                 f"No usable XBRL facts found for {ticker} (CIK {cik}) — nothing to return.",
                 retryable=False,
@@ -218,7 +252,9 @@ class SECEdgarProvider:
         # it's the most universally-tagged duration concept and lines up
         # with how the `fundamentals` table's report_date/filed_date are
         # used downstream (point-in-time factor scoring, DESIGN.md §8.2).
-        report_dates = sorted(net_income_by_period.keys()) or sorted(equity_by_period.keys())
+        # Includes periods with no TTM value (e.g. a company's first year):
+        # they still carry debt_equity, and roe is NULL.
+        report_dates = sorted(known_on)
 
         # Prefetch this ticker's ENTIRE price history in ONE query, not one
         # per XBRL period — companies with 60-100+ quarters of filing
@@ -338,7 +374,7 @@ class SECEdgarProvider:
                 FundamentalsRow(
                     ticker=ticker,
                     report_date=report_date_obj,
-                    filed_date=report_date_obj,  # EDGAR doesn't give a clean per-metric filed date in this view; see note below
+                    filed_date=_resolve_filed_date(known_on[report_date_str], report_date_obj),
                     roe=roe,
                     ev_ebitda=ev_ebitda,
                     fcf_yield=fcf_yield,
@@ -356,31 +392,167 @@ class SECEdgarProvider:
         return results
 
 
-def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
-    """Duration concepts (income statement items) have start+end dates.
-    Keyed by `end` date — the period's closing date, used as this
-    system's report_date anchor."""
-    for tag in candidate_tags:
-        concept = taxonomy.get(tag)
-        if not concept:
+def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple, known_on: Dict[str, Optional[str]]) -> Dict[str, float]:
+    """One value per period `end`, whatever the length of the period. Only
+    for share counts and (via _collect_instant_facts) balance sheet items;
+    income and cash flow need _collect_ttm_facts()."""
+    return _collect_merged_facts(taxonomy, candidate_tags, known_on, _any_value)
+
+
+def _load_history(concept: dict) -> Dict[tuple, list]:
+    """{(start, end): [(filed, value), ...]}, oldest filing first.
+
+    `start` matters because a 10-Q reports the quarter AND the year to date
+    with the same `end`. `filed` matters because figures get restated.
+    `start` is None for balance sheet items."""
+    history = {}
+    for unit_values in concept.get("units", {}).values():
+        for entry in unit_values:
+            if entry.get("end") is None or entry.get("val") is None:
+                continue
+            start = date.fromisoformat(entry["start"]) if entry.get("start") else None
+            span = (start, date.fromisoformat(entry["end"]))
+            history.setdefault(span, []).append((entry.get("filed") or "", entry["val"]))
+    for versions in history.values():
+        versions.sort(key=lambda version: version[0])
+    return history
+
+
+def _as_of(versions: list, cutoff: str) -> Optional[tuple]:
+    """Latest (filed, value) filed on or before `cutoff`, or None."""
+    visible = [version for version in versions if version[0] <= cutoff]
+    return visible[-1] if visible else None
+
+
+def _values_per_end(concept: dict, known_on: Dict[str, Optional[str]], value_at) -> Dict[str, float]:
+    """value_at(history, end, cutoff) for every period end, where cutoff is
+    the day that period became public. Ends with no value are left out."""
+    history = _load_history(concept)
+    first_filed = {}
+    for (_, end), versions in history.items():
+        first_filed[end] = min(versions[0][0], first_filed.get(end, versions[0][0]))
+    by_period = {}
+    for end, own_first_filed in first_filed.items():
+        value = value_at(history, end, known_on.get(end.isoformat()) or own_first_filed)
+        if value is not None:
+            by_period[end.isoformat()] = value
+    return by_period
+
+
+def _is_length(start: Optional[date], end: date, bounds: tuple) -> bool:
+    return start is not None and bounds[0] <= (end - start).days <= bounds[1]
+
+
+def _any_value(history: Dict[tuple, list], end: date, cutoff: str) -> Optional[float]:
+    found = [_as_of(versions, cutoff) for span, versions in history.items() if span[1] == end]
+    found = [version for version in found if version]
+    return found[-1][1] if found else None
+
+
+def _ttm_value(history: Dict[tuple, list], end: date, cutoff: str) -> Optional[float]:
+    """At a fiscal year end, the reported annual figure. Otherwise:
+
+        last full year + this year to date - same part of last year
+
+    Not a sum of four quarters, because most companies report cash flow
+    only as year to date, and Q4 is rarely reported on its own."""
+    this_period = {}
+    for (start, e), versions in history.items():
+        version = _as_of(versions, cutoff)
+        if e == end and start is not None and version:
+            this_period[start] = version[1]
+    for start, val in this_period.items():
+        if _is_length(start, end, _YEAR_DAYS):
+            return val
+    for start, val in this_period.items():
+        for (year_start, year_end), year_versions in history.items():
+            year = _as_of(year_versions, cutoff)
+            if year_end != start - timedelta(days=1) or not _is_length(year_start, year_end, _YEAR_DAYS) or not year:
+                continue
+            for (prior_start, prior_end), prior_versions in history.items():
+                length_gap = abs((prior_end - year_start) - (end - start)).days
+                if prior_start != year_start or length_gap > _PERIOD_MATCH_TOLERANCE_DAYS:
+                    continue
+                # Same vintage as the annual figure: subtracting a restated
+                # part from an unrestated year gives a meaningless number.
+                prior = _as_of(prior_versions, year[0])
+                if prior:
+                    return year[1] + val - prior[1]
+    return None
+
+
+def _quarter_value(history: Dict[tuple, list], end: date, cutoff: str) -> Optional[float]:
+    """The single quarter ending at `end`. If it isn't reported (usually
+    Q4), the full year minus the first nine months. For EPS that is a close
+    approximation, because the share count moves during the year."""
+    for (start, e), versions in history.items():
+        version = _as_of(versions, cutoff)
+        if e == end and _is_length(start, end, _QUARTER_DAYS) and version:
+            return version[1]
+    for (start, e), year_versions in history.items():
+        year = _as_of(year_versions, cutoff)
+        if e != end or not _is_length(start, end, _YEAR_DAYS) or not year:
             continue
-        by_period = {}
-        for unit_values in concept.get("units", {}).values():
+        for (other_start, other_end), versions in history.items():
+            nine_months = _as_of(versions, year[0])
+            if other_start == start and _is_length(other_end, end, _QUARTER_DAYS) and nine_months:
+                return year[1] - nine_months[1]
+    return None
+
+
+def _collect_merged_facts(taxonomy, candidate_tags, known_on, value_at) -> Dict[str, float]:
+    """A period that can't be built is left out (NULL), never approximated.
+    Tags are tried in order per period, so a sparse first tag (confirmed:
+    CAT has only annual NetIncomeLoss; JNJ switched equity tags in 2023)
+    doesn't hide a fuller second one."""
+    by_period = {}
+    for tag in candidate_tags:
+        by_period = {**_values_per_end(taxonomy.get(tag, {}), known_on, value_at), **by_period}
+    return by_period
+
+
+def _collect_ttm_facts(taxonomy: dict, candidate_tags: tuple, known_on: Dict[str, Optional[str]]) -> Dict[str, float]:
+    return _collect_merged_facts(taxonomy, candidate_tags, known_on, _ttm_value)
+
+
+def _collect_quarterly_facts(taxonomy: dict, candidate_tags: tuple, known_on: Dict[str, Optional[str]]) -> Dict[str, float]:
+    return _collect_merged_facts(taxonomy, candidate_tags, known_on, _quarter_value)
+
+
+def _collect_first_filed_dates(taxonomy: dict, candidate_tags: tuple) -> Dict[str, Optional[str]]:
+    """Every period end reported under these tags, with its earliest `filed`
+    date (None if EDGAR gave none).
+
+    A period is repeated as a prior-year comparative in later filings, so
+    the same `end` appears with several `filed` dates. The earliest one is
+    when the market first saw the period."""
+    first_filed = {}
+    for tag in candidate_tags:
+        for unit_values in taxonomy.get(tag, {}).get("units", {}).values():
             for entry in unit_values:
-                end = entry.get("end")
-                val = entry.get("val")
-                if end is not None and val is not None:
-                    by_period[end] = val
-        if by_period:
-            return by_period
-    return {}
+                end, filed = entry.get("end"), entry.get("filed")
+                if end is None or entry.get("val") is None:
+                    continue
+                known = first_filed.setdefault(end, None)
+                if filed and (known is None or filed < known):
+                    first_filed[end] = filed
+    return first_filed
 
 
-def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
+def _resolve_filed_date(filed_str: Optional[str], report_date: date) -> date:
+    """Never returns report_date itself: a missing or malformed `filed`
+    must not quietly turn into "public on the last day of the quarter"."""
+    try:
+        return date.fromisoformat(filed_str[:10])
+    except (TypeError, ValueError):
+        return report_date + timedelta(days=FALLBACK_FILING_LAG_DAYS)
+
+
+def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple, known_on: Dict[str, Optional[str]]) -> Dict[str, float]:
     """Instant concepts (balance sheet items) only have an `end` date
     (a point in time, not a period) — same dict shape as duration facts
     so both can be looked up the same way."""
-    return _collect_duration_facts(taxonomy, candidate_tags)
+    return _collect_duration_facts(taxonomy, candidate_tags, known_on)
 
 
 def _sum_period_dicts(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:
@@ -399,7 +571,10 @@ def _nearest(by_period: Dict[str, float], target_date_str: str) -> Optional[floa
     """Balance-sheet (instant) concepts don't always land on the exact
     same date as the income-statement anchor date — find the closest
     available date at or before the target rather than requiring an
-    exact match, which would drop most rows for no good reason."""
+    exact match, which would drop most rows for no good reason.
+
+    Never more than MAX_CARRY_FORWARD_DAYS back: when a company stops using
+    a tag, its last value would otherwise be reused for years."""
     if not by_period:
         return None
     if target_date_str in by_period:
@@ -407,7 +582,9 @@ def _nearest(by_period: Dict[str, float], target_date_str: str) -> Optional[floa
     candidates = [d for d in by_period if d <= target_date_str]
     if not candidates:
         return None
-    return by_period[max(candidates)]
+    latest = max(candidates)
+    age_days = (date.fromisoformat(target_date_str) - date.fromisoformat(latest)).days
+    return by_period[latest] if age_days <= MAX_CARRY_FORWARD_DAYS else None
 
 
 def _nearest_shares(by_period: Dict[str, float], target_date_str: str, max_days_tolerance: int = 45) -> Optional[float]:
