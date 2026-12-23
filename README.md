@@ -26,6 +26,7 @@ end to end.
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
 | `src/scoring/` | Phase 2: bulk data fetch, momentum/low-vol/quality/value raw factors, sector-relative z-scoring |
+| `src/market_calendar.py` | US trading sessions and holidays: which daily bars should exist |
 | `.github/workflows/tests.yml` | Runs the test suite on every pull request |
 | `.github/workflows/hello_world.yml` | Runs the Phase 0 milestone on GitHub Actions |
 | `.github/workflows/keepalive.yml` | Monthly commit preventing GitHub's 60-day scheduled-workflow disable (fix #1) |
