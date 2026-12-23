@@ -66,6 +66,13 @@ UPDATE ingestion_config SET active_provider = 'tiingo' WHERE data_type = 'price'
 - Factor scoring fails instead of scoring when under 95% of active tickers have
   complete history (`PRICE_HEALTH_MIN_COMPLETE_SHARE`).
 
+Scores and labels computed while sessions were missing are not changed by the
+repair. To rebuild them once prices are complete, preview first, then apply:
+```bash
+python scripts/rebuild_after_price_repair.py --since 2026-08-01
+python scripts/rebuild_after_price_repair.py --since 2026-08-01 --apply
+```
+
 The default budget of 400 requests a day is below a ~500-ticker universe, so
 some tickers run a session behind. To keep them all current:
 ```sql
