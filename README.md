@@ -54,6 +54,15 @@ Default: `yfinance` (no API key needed). Switch to Tiingo by setting
 UPDATE ingestion_config SET active_provider = 'tiingo' WHERE data_type = 'price';
 ```
 
+**Splits and dividends:** each daily fetch re-requests the last few stored bars.
+If the provider has restated their `adj_close`, the ticker's stored history is
+rescaled to match and the change is noted in `job_runs`. Tickers that split
+*before* this check existed need one fresh backfill:
+```sql
+UPDATE ingestion_state SET last_fetched_date = NULL, fetch_status = 'pending', retry_count = 0
+WHERE data_type = 'price' AND ticker = '<TICKER>';
+```
+
 ## Fundamentals data provider
 
 Fundamentals ingestion (`src/providers/sec_edgar_provider.py`) uses **SEC

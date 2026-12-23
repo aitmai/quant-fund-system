@@ -7,7 +7,8 @@ not a separate branch of code.
   - Never attempted (last_fetched_date IS NULL)      -> full backfill fetch
   - pending/failed with retry_count < 3               -> retry (backfill or a
                                                          previously-failed maintenance fetch)
-  - complete but stale (last_fetched_date < today-1)  -> incremental maintenance fetch
+  - complete but stale (last_fetched_date < today-1)  -> incremental maintenance fetch,
+                                                         overlapping the last few stored bars
 Newly added tickers (from universe sync) automatically re-enter backfill,
 since they get a fresh ingestion_state row with no last_fetched_date.
 """
@@ -16,9 +17,10 @@ import os
 import sys
 import time
 from datetime import date, timedelta
+from typing import List, Optional, Tuple
 
 from . import budget
-from ..providers.price_provider_base import AllProvidersUnavailableError, PriceProviderError
+from ..providers.price_provider_base import AllProvidersUnavailableError, PriceBar, PriceProviderError
 from ..providers.provider_factory import fetch_with_fallback
 
 DEFAULT_BACKFILL_YEARS = int(os.environ.get("PRICE_BACKFILL_YEARS", "3"))
@@ -40,6 +42,16 @@ REQUEST_DELAY_SECONDS = float(os.environ.get("PRICE_REQUEST_DELAY_SECONDS", "0.5
 # your patience) for nothing. Stop early; retry_count/fetch_status already
 # ensures these get picked up again on the next scheduled run.
 MAX_CONSECUTIVE_FAILURES = int(os.environ.get("PRICE_MAX_CONSECUTIVE_FAILURES", "15"))
+
+# A split or dividend makes the provider restate adj_close for every EARLIER
+# date, but a maintenance fetch only asks for new dates, so stored history
+# would stay on the old basis (a 10-for-1 split then reads as a -90% day).
+# Re-requesting the last few stored bars reveals the restatement in the same
+# API call, which matters given Tiingo's ~50 requests/hour.
+OVERLAP_BARS = 5
+# Ignore float noise (~1e-7 between identical yfinance requests) while still
+# catching any real dividend.
+ADJUSTMENT_TOLERANCE = 1e-4
 
 
 def seed_new_tickers(conn):
@@ -95,11 +107,65 @@ def get_candidates(conn, limit: int):
             return cur.fetchall()
 
 
-def upsert_price_bars(conn, bars):
+def fetch_recent_adj_closes(conn, ticker: str) -> List[Tuple[date, float]]:
+    """The last OVERLAP_BARS stored (date, adj_close) pairs, oldest first."""
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT date, adj_close FROM price_history
+                WHERE ticker = %s AND adj_close IS NOT NULL
+                ORDER BY date DESC
+                LIMIT %s
+                """,
+                (ticker, OVERLAP_BARS),
+            )
+            return [(d, float(adj_close)) for d, adj_close in reversed(cur.fetchall())]
+
+
+def adjustment_ratio(ticker: str, stored: List[Tuple[date, float]], bars: List[PriceBar]) -> Optional[float]:
+    """Factor that moves stored adj_close onto the basis `bars` uses, or
+    None if they already agree.
+
+    Uses the OLDEST overlapping bar, so the ratio covers every event since.
+    The newest stored bar is never used: it may be an intraday price, and
+    its correction would look like an adjustment.
+
+    Raises PriceProviderError when nothing overlaps. Appending bars whose
+    basis can't be checked is how history gets silently corrupted.
+    """
+    settled = stored[:-1]
+    if not settled:
+        return None
+    fresh = {b.date: b.adj_close for b in bars if b.adj_close}
+    for day, stored_adj_close in settled:
+        if day in fresh and stored_adj_close:
+            ratio = fresh[day] / stored_adj_close
+            return ratio if abs(ratio - 1) > ADJUSTMENT_TOLERANCE else None
+    raise PriceProviderError(
+        f"{ticker}: response has none of the stored bars from {settled[0][0]} on, "
+        f"so its adjustment basis can't be verified",
+        retryable=True,
+    )
+
+
+def upsert_price_bars(conn, bars, rescale: Optional[float] = None):
+    """Upsert bars, first multiplying the ticker's stored adj_close by
+    `rescale` if given. One transaction: a rescale that landed without its
+    bars would be applied a second time by the next run."""
     if not bars:
         return
     with conn:
         with conn.cursor() as cur:
+            if rescale is not None:
+                cur.execute(
+                    """
+                    UPDATE price_history
+                    SET adj_close = ROUND(adj_close * CAST(%s AS NUMERIC), 8)
+                    WHERE ticker = %s
+                    """,
+                    (rescale, bars[0].ticker),
+                )
             cur.executemany(
                 """
                 INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close)
@@ -179,8 +245,17 @@ def run(conn, job=None) -> dict:
             continue
 
         try:
+            stored = fetch_recent_adj_closes(conn, ticker) if last_fetched_date else []
+            if stored:
+                start_date = min(start_date, stored[0][0])
             bars, provider_used = fetch_with_fallback(conn, ticker, start_date, today)
-            upsert_price_bars(conn, bars)
+            ratio = adjustment_ratio(ticker, stored, bars)
+            upsert_price_bars(conn, bars, rescale=ratio)
+            if ratio is not None:
+                msg = f"{ticker}: split/dividend detected, rescaled stored adj_close by {ratio:.6g}"
+                print(f"INFO: {msg}", file=sys.stderr)
+                if job:
+                    job.note(msg)
             mark_success(conn, ticker, today, provider_used)
             budget.record_usage(conn, "price", calls=1)
             succeeded += 1

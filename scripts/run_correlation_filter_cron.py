@@ -133,7 +133,7 @@ def _fetch_returns_matrix(cur, tickers, as_of_date, window_days):
     lookback_start = as_of_date - timedelta(days=int(window_days * 1.6))  # generous calendar-day buffer for weekends/holidays
     cur.execute(
         """
-        SELECT ticker, date, close FROM price_history
+        SELECT ticker, date, COALESCE(adj_close, close) AS close FROM price_history
         WHERE ticker = ANY(%s) AND date <= %s AND date >= %s
         ORDER BY date
         """,

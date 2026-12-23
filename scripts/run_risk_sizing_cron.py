@@ -113,7 +113,7 @@ def _fetch_stage4_accepted(cur, score_date):
 def _fetch_realized_vol(cur, ticker, as_of_date):
     cur.execute(
         """
-        SELECT close FROM price_history
+        SELECT COALESCE(adj_close, close) FROM price_history
         WHERE ticker = %s AND date <= %s
         ORDER BY date DESC
         LIMIT %s
