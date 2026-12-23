@@ -10,14 +10,59 @@ against a real published contract — see tests): a VIX futures contract
 for month M expires on the Wednesday that is 30 days before the third
 Friday of month M+1. Verified 2026-07-15 against a real CBOE URL:
 VX_2027-01-20.csv is the January 2027 contract, and this formula
-reproduces 2027-01-20 exactly.
+reproduces 2027-01-20 exactly. When that Wednesday or that third Friday
+is a market holiday, the contract expires on the business day before the
+Wednesday instead (e.g. VX_2027-05-18.csv: the third Friday of June 2027
+is the Juneteenth holiday).
 
 Pure date math, no I/O — fetching the actual CSV lives in
 src/providers/vix_futures_provider.py.
 """
 
 from datetime import date, timedelta
+from functools import lru_cache
 from typing import Tuple
+
+from pandas.tseries.holiday import (
+    AbstractHolidayCalendar,
+    GoodFriday,
+    Holiday,
+    USLaborDay,
+    USMartinLutherKingJr,
+    USMemorialDay,
+    USPresidentsDay,
+    USThanksgivingDay,
+    nearest_workday,
+    sunday_to_monday,
+)
+
+
+class USMarketHolidays(AbstractHolidayCalendar):
+    """Scheduled full-day US market closures. Not the federal calendar:
+    Good Friday is a market holiday, Columbus Day and Veterans Day aren't,
+    and a Saturday New Year's Day isn't moved to the Friday before."""
+
+    rules = [
+        Holiday("New Year's Day", month=1, day=1, observance=sunday_to_monday),
+        USMartinLutherKingJr,
+        USPresidentsDay,
+        GoodFriday,
+        USMemorialDay,
+        Holiday("Juneteenth", month=6, day=19, start_date="2022-01-01", observance=nearest_workday),
+        Holiday("Independence Day", month=7, day=4, observance=nearest_workday),
+        USLaborDay,
+        USThanksgivingDay,
+        Holiday("Christmas Day", month=12, day=25, observance=nearest_workday),
+    ]
+
+
+@lru_cache(maxsize=None)
+def market_holidays(year: int) -> frozenset:
+    return frozenset(USMarketHolidays().holidays(f"{year}-01-01", f"{year}-12-31").date)
+
+
+def _is_trading_day(day: date) -> bool:
+    return day.weekday() < 5 and day not in market_holidays(day.year)
 
 
 def third_friday(year: int, month: int) -> date:
@@ -31,23 +76,19 @@ def third_friday(year: int, month: int) -> date:
 def vix_futures_expiration(contract_year: int, contract_month: int) -> date:
     """Expiration date for the VIX futures contract nominally labeled
     with `contract_month`/`contract_year` (e.g. contract_month=1 for a
-    "January" contract). CBOE's rule references the FOLLOWING month's
-    third Friday, then steps back to the nearest Wednesday on or before
-    the 30-days-prior target — the 30-day offset doesn't always land
-    exactly on a Wednesday itself, so this walks backward to find it,
-    matching CBOE's actual published calendar rather than assuming an
-    exact 30-day arithmetic hit every time."""
-    next_month = contract_month + 1
-    next_year = contract_year
-    if next_month > 12:
-        next_month = 1
-        next_year += 1
-
+    "January" contract). CBOE's rule: 30 days before the FOLLOWING month's
+    third Friday, which is always a Wednesday. If either of those two days
+    is a market holiday, the contract expires on the trading day before
+    that Wednesday."""
+    next_year, next_month = _next_contract_month(contract_year, contract_month)
     reference_friday = third_friday(next_year, next_month)
-    target = reference_friday - timedelta(days=30)
-    while target.weekday() != 2:  # Wednesday = weekday 2
-        target -= timedelta(days=1)
-    return target
+    expiration = reference_friday - timedelta(days=30)
+    if _is_trading_day(expiration) and _is_trading_day(reference_friday):
+        return expiration
+    expiration -= timedelta(days=1)
+    while not _is_trading_day(expiration):
+        expiration -= timedelta(days=1)
+    return expiration
 
 
 def _next_contract_month(year: int, month: int) -> Tuple[int, int]:
@@ -97,14 +138,8 @@ def effective_sizing_contract(as_of: date, roll_window_trading_days: int = 5) ->
     DESIGN.md's roll rule: "roll to the next month's contract 5 trading
     days before front-month expiry."
 
-    Trading days are approximated via numpy.busday_count (Mon-Fri, no
-    market holiday calendar) — a documented approximation, not exact.
-    This can overstate the true trading-day gap by 0-2 days around a
-    holiday, which only matters right at the roll boundary; given the
-    roll window itself is a 5-day band, not a single trigger day, this
-    approximation is acceptably conservative for v1 rather than pulling
-    in a full market-holiday calendar dependency for a Phase-9 sizing
-    heuristic.
+    Trading days exclude weekends and market holidays, so the roll isn't a
+    day late in a holiday week.
 
     Returns (contract_expiration, rolled) — `rolled=True` means the
     calendar front-month was inside the roll window and the next-month
@@ -113,7 +148,8 @@ def effective_sizing_contract(as_of: date, roll_window_trading_days: int = 5) ->
     import numpy as np
 
     front, nxt, next2 = nearest_unexpired_contracts(as_of, count=3)
-    trading_days_to_front_expiry = int(np.busday_count(as_of, front))
+    holidays = sorted(market_holidays(as_of.year) | market_holidays(front.year))
+    trading_days_to_front_expiry = int(np.busday_count(as_of, front, holidays=holidays))
 
     if trading_days_to_front_expiry <= roll_window_trading_days:
         return nxt, True
