@@ -17,6 +17,7 @@ end to end.
 | `migrations/001_initial_schema.sql` | Every table from DESIGN.md §6, run once against Supabase |
 | `migrations/002_phase1_ingestion.sql` | Phase 1 additions: provider selection, per-ticker provider audit, daily usage ledger |
 | `migrations/003_sec_edgar_fundamentals.sql` | `universe.cik` column (for EDGAR lookups) + updated fundamentals budget config for the EDGAR provider swap |
+| `migrations/006_factor_deciles.sql` | Phase 2 follow-up: per-factor sector-relative decile columns (`momentum_decile`, `quality_decile`, `value_decile`, `lowvol_decile`) on `factor_scores` |
 | `scripts/test_connection.py` | Phase 0 milestone script — proves DB connectivity |
 | `scripts/run_universe_sync.py` | Phase 1: index constituent diffing (S&P 500 / Russell 1000) → `universe` |
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
@@ -96,9 +97,22 @@ as "ROE, margin stability, debt/equity," but the `fundamentals` table
 (built in Phase 1) has no margin-history column. `earnings_variance`
 (trailing-4-quarter EPS stdev, already computed during ingestion) is
 substituted as the stability component — a genuine proxy, not the same
-metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
-fix #5 removed the fixed-weight composite this column was presumably
-built around, and no per-factor decile meaning is specified anywhere.
+metric.
+
+**Decile ranks (decision made, replacing the earlier known gap):**
+`factor_scores.decile_rank` is still left NULL, deliberately — it is a
+single column, and DESIGN.md's fix #5 removed the fixed-weight
+composite it was presumably built around, so a single decile has no
+defined meaning. Instead, migration `006_factor_deciles.sql` adds a
+per-factor decile column per factor (`momentum_decile`,
+`quality_decile`, `value_decile`, `lowvol_decile`), computed in
+`src/scoring/decile.py`: each factor's z-scores ranked 1–10 (1 =
+lowest, 10 = highest) **within sector only**, consistent with
+sector-relative z-scoring above. A ticker missing a factor gets no
+decile for that factor (NULL, never imputed), a sector with fewer than
+2 scored tickers gets no deciles, and ties are broken deterministically
+by ticker symbol (documented in `decile.py`) so deciles are balanced
+and reproducible. No composite score is reintroduced.
 
 ## Build sequence
 

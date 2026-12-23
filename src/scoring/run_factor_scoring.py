@@ -14,14 +14,16 @@ Design calls locked in 2026-07-13 (not specified in DESIGN.md itself):
     against the total active universe — not buried in a warning, front
     and center in the summary every single run.
 
-OPEN QUESTION, flagged rather than silently decided: `factor_scores.decile_rank`
-is a single column, but DESIGN.md's fix #5 explicitly removed the
-fixed-weight composite score this table was presumably designed around
-(Stage 3's ML model does the weighting/ranking now, not Stage 2). What
-"decile" would even mean here without a composite isn't specified
-anywhere — left NULL for now rather than inventing a meaning. If you want
-a specific per-factor decile (e.g. momentum decile, quality decile),
-that's a schema change (4 columns, not 1) worth deciding explicitly.
+DECILE DECISION (explicit, replacing the earlier open question):
+`factor_scores.decile_rank` is a single column, but DESIGN.md's fix #5
+explicitly removed the fixed-weight composite score this table was
+presumably designed around (Stage 3's ML model does the weighting/
+ranking now, not Stage 2), so a single decile has no defined meaning.
+The schema change flagged here has now been made explicitly instead
+(migration 006): each factor gets its own sector-relative decile
+column (momentum_decile, quality_decile, value_decile, lowvol_decile,
+1-10, computed in decile.py alongside the z-scores). The legacy
+`decile_rank` column stays NULL — no composite is reintroduced.
 """
 
 import sys
@@ -31,6 +33,7 @@ from typing import Dict
 from . import data_fetch
 from .momentum_lowvol import compute_momentum_and_lowvol
 from .quality_value import QUALITY_SUB_METRICS, VALUE_SUB_METRICS, compute_quality_value_raw
+from .decile import sector_decile_rank
 from .zscore import average_available_zscores, sector_zscore
 
 
@@ -63,6 +66,14 @@ def run(conn, job=None, score_date=None) -> dict:
     quality_z = average_available_zscores(list(quality_sub_z.values()))
     value_z = average_available_zscores(list(value_sub_z.values()))
 
+    # Per-factor deciles, ranked from the z-scores within sector (see
+    # decile.py). A ticker with no z for a factor is absent from that
+    # factor's decile dict too, so its decile stays NULL — no imputation.
+    momentum_decile = sector_decile_rank(momentum_z, sector_map)
+    lowvol_decile = sector_decile_rank(lowvol_z, sector_map)
+    quality_decile = sector_decile_rank(quality_z, sector_map)
+    value_decile = sector_decile_rank(value_z, sector_map)
+
     all_tickers = set(universe_df["ticker"])
     rows = []
     for ticker in all_tickers:
@@ -74,6 +85,10 @@ def run(conn, job=None, score_date=None) -> dict:
                 quality_z.get(ticker),
                 value_z.get(ticker),
                 lowvol_z.get(ticker),
+                momentum_decile.get(ticker),
+                quality_decile.get(ticker),
+                value_decile.get(ticker),
+                lowvol_decile.get(ticker),
             )
         )
 
@@ -103,13 +118,20 @@ def _upsert_factor_scores(conn, rows, run_type: str, run_id: str):
             cur.executemany(
                 """
                 INSERT INTO factor_scores
-                    (ticker, score_date, momentum_z, quality_z, value_z, lowvol_z, run_type, run_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    (ticker, score_date, momentum_z, quality_z, value_z, lowvol_z,
+                     momentum_decile, quality_decile, value_decile, lowvol_decile,
+                     run_type, run_id)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (ticker, score_date, run_id) DO UPDATE SET
                     momentum_z = EXCLUDED.momentum_z, quality_z = EXCLUDED.quality_z,
-                    value_z = EXCLUDED.value_z, lowvol_z = EXCLUDED.lowvol_z
+                    value_z = EXCLUDED.value_z, lowvol_z = EXCLUDED.lowvol_z,
+                    momentum_decile = EXCLUDED.momentum_decile,
+                    quality_decile = EXCLUDED.quality_decile,
+                    value_decile = EXCLUDED.value_decile,
+                    lowvol_decile = EXCLUDED.lowvol_decile
                 """,
-                [(t, d, m, q, v, lv, run_type, run_id) for (t, d, m, q, v, lv) in rows],
+                [(t, d, m, q, v, lv, md, qd, vd, lvd, run_type, run_id)
+                 for (t, d, m, q, v, lv, md, qd, vd, lvd) in rows],
             )
 
 
