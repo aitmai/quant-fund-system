@@ -17,7 +17,7 @@
       <div class="table-wrap">
         <table>
           <tr><th>Sector</th><th>Weight</th></tr>
-          {% for sector, weight in latest.sector_concentration.items() %}
+          {% for sector, weight in latest.sector_concentration | dictsort(by='value', reverse=true) %}
             <tr><td>{{ sector }}</td><td class="mono">{{ "%.1f%%"|format(weight) }}</td></tr>
           {% endfor %}
         </table>
@@ -40,10 +40,26 @@
       <div class="empty-state"><div class="empty-title">No factor exposure recorded</div></div>
     {% endif %}
   </div>
+
+  <div class="section card">
+    <h2>Correlated groups</h2>
+    {% if latest.top_correlated_clusters %}
+      <div class="table-wrap">
+        <table>
+          <tr><th>Holdings that move together</th><th>Weight</th></tr>
+          {% for cluster in latest.top_correlated_clusters %}
+            <tr><td class="mono">{{ cluster.tickers | join(", ") }}</td><td class="mono">{{ "%.1f%%"|format(cluster.weight_pct) }}</td></tr>
+          {% endfor %}
+        </table>
+      </div>
+    {% else %}
+      <div class="empty-state"><div class="empty-title">No highly correlated holdings</div></div>
+    {% endif %}
+  </div>
 {% else %}
   <div class="card empty-state">
     <div class="empty-title">No portfolio risk snapshots yet</div>
-    <div class="empty-detail">portfolio_risk_snapshots fills in once Stage 6 (portfolio risk aggregation) is built and has real positions to aggregate.</div>
+    <div class="empty-detail">Written by scripts/run_portfolio_risk_cron.py once the fund holds long positions.</div>
   </div>
 {% endif %}
 
