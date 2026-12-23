@@ -59,6 +59,10 @@ from src.db import get_connection
 from src.job_run import JobRun
 
 
+# One SPY option contract covers 100 shares; its quoted price is per share.
+CONTRACT_MULTIPLIER = {"spy_put": 100}
+
+
 def _get_fund_start_date(cur):
     cur.execute("SELECT fund_start_date FROM fund_metadata WHERE id = 1")
     row = cur.fetchone()
@@ -87,7 +91,7 @@ def _get_position(cur, ticker: str, sleeve: str):
     return (float(quantity), float(avg_cost_basis), purchase_date)
 
 
-def _record_buy(cur, ticker, sleeve, quantity, price, trade_date):
+def _record_buy(cur, ticker, sleeve, quantity, price, trade_date, multiplier=1):
     existing = _get_position(cur, ticker, sleeve)
     if existing:
         old_qty, old_avg_cost, purchase_date = existing
@@ -98,8 +102,8 @@ def _record_buy(cur, ticker, sleeve, quantity, price, trade_date):
         new_avg_cost = price
         purchase_date = trade_date
 
-    market_value = new_qty * price
-    unrealized_pnl = market_value - (new_qty * new_avg_cost)
+    market_value = new_qty * price * multiplier
+    unrealized_pnl = market_value - (new_qty * new_avg_cost * multiplier)
 
     cur.execute(
         """
@@ -118,7 +122,7 @@ def _record_buy(cur, ticker, sleeve, quantity, price, trade_date):
     )
 
 
-def _record_sell(cur, ticker, sleeve, quantity, price, trade_date, commission_fees):
+def _record_sell(cur, ticker, sleeve, quantity, price, trade_date, commission_fees, multiplier=1):
     existing = _get_position(cur, ticker, sleeve)
     if not existing or existing[0] < quantity:
         held = existing[0] if existing else 0
@@ -132,8 +136,8 @@ def _record_sell(cur, ticker, sleeve, quantity, price, trade_date, commission_fe
     old_qty, avg_cost_basis, purchase_date = existing
     remaining_qty = old_qty - quantity
 
-    proceeds = quantity * price
-    cost_basis = quantity * avg_cost_basis
+    proceeds = quantity * price * multiplier
+    cost_basis = quantity * avg_cost_basis * multiplier
     realized_gain_loss = proceeds - cost_basis - commission_fees
     return_pct = (realized_gain_loss / cost_basis * 100) if cost_basis else None
     holding_period_days = (trade_date - purchase_date).days if purchase_date else None
@@ -151,8 +155,8 @@ def _record_sell(cur, ticker, sleeve, quantity, price, trade_date, commission_fe
     if remaining_qty == 0:
         cur.execute("DELETE FROM positions WHERE ticker = %s AND sleeve = %s", (ticker, sleeve))
     else:
-        market_value = remaining_qty * price
-        unrealized_pnl = market_value - (remaining_qty * avg_cost_basis)
+        market_value = remaining_qty * price * multiplier
+        unrealized_pnl = market_value - (remaining_qty * avg_cost_basis * multiplier)
         cur.execute(
             """
             UPDATE positions
@@ -181,7 +185,8 @@ def main():
 
     ticker = args.ticker.upper()
     trade_date = date.fromisoformat(args.trade_date) if args.trade_date else date.today()
-    dollar_amount = args.quantity * args.price
+    multiplier = CONTRACT_MULTIPLIER.get(args.instrument_type, 1)
+    dollar_amount = args.quantity * args.price * multiplier
 
     conn = get_connection()
     try:
@@ -203,11 +208,11 @@ def main():
                     )
 
                     if args.side == "buy":
-                        _record_buy(cur, ticker, args.sleeve, args.quantity, args.price, trade_date)
+                        _record_buy(cur, ticker, args.sleeve, args.quantity, args.price, trade_date, multiplier)
                         job.note(f"bought {args.quantity} {ticker} ({args.sleeve}) @ {args.price}")
                     else:
                         realized = _record_sell(
-                            cur, ticker, args.sleeve, args.quantity, args.price, trade_date, args.commission
+                            cur, ticker, args.sleeve, args.quantity, args.price, trade_date, args.commission, multiplier
                         )
                         job.note(f"sold {args.quantity} {ticker} ({args.sleeve}) @ {args.price}, realized {realized:.2f}")
 
