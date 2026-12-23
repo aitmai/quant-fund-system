@@ -66,12 +66,15 @@ UPSERT_MAX_RETRIES = int(os.environ.get("LABEL_UPSERT_MAX_RETRIES", "3"))
 UPSERT_RETRY_DELAY_SECONDS = int(os.environ.get("LABEL_UPSERT_RETRY_DELAY_SECONDS", "5"))
 
 
-def _fetch_score_dates_needing_labels(conn, horizon: int) -> pd.DataFrame:
+def _fetch_score_dates_needing_labels(
+    conn, horizon: int, recompute_since: Optional[date] = None
+) -> pd.DataFrame:
     """Distinct (ticker, score_date) pairs from factor_scores that don't
     already have a training_labels row for this horizon. Reads distinct
     pairs regardless of which run_id produced the factor_scores row —
     the label is a pure function of price history, independent of which
-    specific scoring run wrote the features for that date."""
+    specific scoring run wrote the features for that date. Score dates
+    from recompute_since onwards are included even if already labeled."""
     with conn.cursor() as cur:
         cur.execute(
             """
@@ -80,10 +83,10 @@ def _fetch_score_dates_needing_labels(conn, horizon: int) -> pd.DataFrame:
             LEFT JOIN training_labels tl
               ON tl.ticker = fs.ticker AND tl.score_date = fs.score_date
               AND tl.horizon_trading_days = %s
-            WHERE tl.ticker IS NULL
+            WHERE tl.ticker IS NULL OR fs.score_date >= %s
             ORDER BY fs.score_date, fs.ticker
             """,
-            (horizon,),
+            (horizon, recompute_since),
         )
         rows = cur.fetchall()
     return pd.DataFrame(rows, columns=["ticker", "score_date"])
@@ -133,14 +136,16 @@ def _forward_return_for_ticker(ticker_prices: Optional[pd.DataFrame], score_date
     return (end_price - start_price) / start_price * 100.0
 
 
-def compute_labels(conn, horizon: int = None) -> dict:
+def compute_labels(conn, horizon: int = None, recompute_since: Optional[date] = None) -> dict:
     """Computes and upserts training_labels for every (ticker, score_date)
-    in factor_scores that doesn't already have one for this horizon.
+    in factor_scores that doesn't already have one for this horizon, and
+    replaces existing labels from recompute_since onwards (for use after
+    price_history was corrected).
     Returns a summary dict: candidates considered, how many got a real
     label, how many are still waiting on their forward window to
     conclude."""
     horizon = horizon if horizon is not None else HORIZON_TRADING_DAYS
-    pending = _fetch_score_dates_needing_labels(conn, horizon)
+    pending = _fetch_score_dates_needing_labels(conn, horizon, recompute_since)
     if pending.empty:
         return {"candidates": 0, "labeled": 0, "not_yet_computable": 0}
 

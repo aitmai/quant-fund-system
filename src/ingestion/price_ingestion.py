@@ -7,18 +7,33 @@ not a separate branch of code.
   - Never attempted (last_fetched_date IS NULL)      -> full backfill fetch
   - pending/failed with retry_count < 3               -> retry (backfill or a
                                                          previously-failed maintenance fetch)
-  - complete but stale (last_fetched_date < today-1)  -> incremental maintenance fetch
+  - complete but missing the latest session           -> incremental maintenance fetch
 Newly added tickers (from universe sync) automatically re-enter backfill,
 since they get a fresh ingestion_state row with no last_fetched_date.
+
+Only completed sessions are stored, and last_fetched_date is the newest bar
+actually stored, never the date the job ran. This cron runs around the
+clock: recording "today" before today's close existed made the next fetch
+start from tomorrow, so that session was skipped for good.
+
+A maintenance fetch re-requests the newest stored bar along with the new
+ones. The ticker's whole history is downloaded instead when stored sessions
+are missing, or when that bar's adj_close no longer matches: a split or
+dividend has restated it, so every older bar is on the wrong basis too.
 """
 
 import os
 import sys
 import time
+from dataclasses import dataclass
 from datetime import date, timedelta
+from typing import Dict, List, NamedTuple, Optional, Tuple
+
+from psycopg2.extras import execute_values
 
 from . import budget
-from ..providers.price_provider_base import AllProvidersUnavailableError, PriceProviderError
+from ..market_calendar import GAP_ALLOWANCE, last_completed_session, trading_days
+from ..providers.price_provider_base import AllProvidersUnavailableError, PriceBar, PriceProviderError
 from ..providers.provider_factory import fetch_with_fallback
 
 DEFAULT_BACKFILL_YEARS = int(os.environ.get("PRICE_BACKFILL_YEARS", "3"))
@@ -40,6 +55,34 @@ REQUEST_DELAY_SECONDS = float(os.environ.get("PRICE_REQUEST_DELAY_SECONDS", "0.5
 # your patience) for nothing. Stop early; retry_count/fetch_status already
 # ensures these get picked up again on the next scheduled run.
 MAX_CONSECUTIVE_FAILURES = int(os.environ.get("PRICE_MAX_CONSECUTIVE_FAILURES", "15"))
+# How long to leave a ticker alone after a fetch that brought no new bar
+# (provider running late, trading halt), instead of asking again every hour.
+RECHECK_HOURS = 6
+# Relative adj_close change that counts as a restatement. Above the
+# cent-level rounding differences between Tiingo and Yahoo, below an
+# ordinary quarterly dividend.
+RESTATEMENT_TOLERANCE = 0.001
+
+
+@dataclass(frozen=True)
+class StoredHistory:
+    """The usable bars price_history holds for one ticker."""
+    first_date: date
+    last_date: date
+    last_adj_close: Optional[float]
+    bar_count: int
+
+    @property
+    def has_gaps(self) -> bool:
+        expected = len(trading_days(self.first_date, self.last_date))
+        return expected - self.bar_count > GAP_ALLOWANCE
+
+
+class PriceUpdate(NamedTuple):
+    bars: List[PriceBar]
+    provider: str
+    api_calls: int = 1
+    reload_reason: Optional[str] = None  # set when the whole history was downloaded again
 
 
 def seed_new_tickers(conn):
@@ -73,7 +116,8 @@ def seed_new_tickers(conn):
 FAILED_RETRY_COOLDOWN_DAYS = int(os.environ.get("PRICE_FAILED_RETRY_COOLDOWN_DAYS", "14"))
 
 
-def get_candidates(conn, limit: int):
+def get_candidates(conn, limit: int, last_session: Optional[date] = None):
+    last_session = last_session or last_completed_session()
     with conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -84,15 +128,76 @@ def get_candidates(conn, limit: int):
                 WHERE s.data_type = 'price'
                   AND (
                         (s.fetch_status IN ('pending', 'failed') AND s.retry_count < %s)
-                     OR (s.fetch_status = 'complete' AND s.last_fetched_date < CURRENT_DATE - INTERVAL '1 day')
+                     OR (s.fetch_status = 'complete' AND s.last_fetched_date < %s
+                         AND s.last_attempt_at < NOW() - INTERVAL '%s hours')
                      OR (s.fetch_status = 'failed' AND s.last_attempt_at < NOW() - INTERVAL '%s days')
                   )
                 ORDER BY s.priority_rank ASC, s.last_attempt_at ASC NULLS FIRST
                 LIMIT %s
                 """,
-                (MAX_RETRY_COUNT, FAILED_RETRY_COOLDOWN_DAYS, limit),
+                (MAX_RETRY_COUNT, last_session, RECHECK_HOURS, FAILED_RETRY_COOLDOWN_DAYS, limit),
             )
             return cur.fetchall()
+
+
+def fetch_stored_history(conn, tickers: List[str]) -> Dict[str, StoredHistory]:
+    """One query for every ticker about to be fetched. Tickers with no
+    stored prices are absent from the result. Rows without a close don't
+    count: earlier versions stored Yahoo's empty closes as NULL."""
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT ticker, MIN(date), MAX(date),
+                       (ARRAY_AGG(adj_close ORDER BY date DESC))[1], COUNT(*)
+                FROM price_history
+                WHERE ticker = ANY(%s) AND close IS NOT NULL
+                GROUP BY ticker
+                """,
+                (tickers,),
+            )
+            rows = cur.fetchall()
+    return {
+        ticker: StoredHistory(first, last, float(adj_close) if adj_close is not None else None, count)
+        for ticker, first, last, adj_close, count in rows
+    }
+
+
+def fetch_price_update(conn, ticker: str, stored: Optional[StoredHistory], last_session: date) -> PriceUpdate:
+    """Fetch whatever `ticker` needs to be complete through last_session."""
+    backfill_start = last_session - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
+    if stored is None:
+        return PriceUpdate(*_fetch_completed_bars(conn, ticker, backfill_start, last_session))
+
+    # From the first stored bar, so no older row is left on a previous basis.
+    reload_start = min(stored.first_date, backfill_start)
+    if stored.has_gaps or stored.last_date > last_session:
+        bars, provider = _fetch_completed_bars(conn, ticker, reload_start, last_session)
+        return PriceUpdate(bars, provider, reload_reason="missing or unfinished sessions")
+
+    bars, provider = _fetch_completed_bars(conn, ticker, stored.last_date, last_session)
+    if _is_restated(stored, bars):
+        bars, provider = _fetch_completed_bars(conn, ticker, reload_start, last_session)
+        return PriceUpdate(bars, provider, api_calls=2, reload_reason="restated prices")
+    return PriceUpdate(bars, provider)
+
+
+def _fetch_completed_bars(conn, ticker: str, start: date, last_session: date) -> Tuple[List[PriceBar], str]:
+    """Bars for completed sessions only, one per date, oldest first."""
+    bars, provider = fetch_with_fallback(conn, ticker, start, last_session)
+    # Yahoo can append a live bar for a session that is still trading, repeat
+    # a date, or return the newest session with an empty close.
+    by_date = {bar.date: bar for bar in bars if bar.date <= last_session and bar.close is not None}
+    if not by_date:
+        raise PriceProviderError(f"{provider} returned no completed sessions for {ticker} since {start}")
+    return [by_date[day] for day in sorted(by_date)], provider
+
+
+def _is_restated(stored: StoredHistory, bars: List[PriceBar]) -> bool:
+    refetched = next((bar.adj_close for bar in bars if bar.date == stored.last_date), None)
+    if not refetched or not stored.last_adj_close:
+        return True  # can't be compared, and a missed split corrupts everything before it
+    return abs(refetched / stored.last_adj_close - 1) > RESTATEMENT_TOLERANCE
 
 
 def upsert_price_bars(conn, bars):
@@ -100,10 +205,11 @@ def upsert_price_bars(conn, bars):
         return
     with conn:
         with conn.cursor() as cur:
-            cur.executemany(
+            execute_values(
+                cur,
                 """
                 INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES %s
                 ON CONFLICT (ticker, date) DO UPDATE SET
                     open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
                     close = EXCLUDED.close, volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close
@@ -155,34 +261,29 @@ def run(conn, job=None) -> dict:
             "processed": 0,
             "succeeded": 0,
             "failed": 0,
+            "reloaded": 0,
             "skipped_reason": reason,
             "stopped_early_reason": "",
         }
 
-    candidates = get_candidates(conn, tickers_remaining)
-    today = date.today()
+    last_session = last_completed_session()
+    candidates = get_candidates(conn, tickers_remaining, last_session)
+    stored_history = fetch_stored_history(conn, [ticker for ticker, _, _ in candidates])
     succeeded = 0
+    reloaded = 0
     failed = 0
     consecutive_failures = 0
     stopped_early_reason = ""
 
-    for ticker, last_fetched_date, retry_count in candidates:
-        start_date = (
-            last_fetched_date + timedelta(days=1)
-            if last_fetched_date
-            else today - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
-        )
-        if start_date > today:
-            # Already caught up (e.g. ran twice same day) — nothing to do, mark complete.
-            mark_success(conn, ticker, today, "n/a")
-            consecutive_failures = 0
-            continue
-
+    for ticker, _, retry_count in candidates:
         try:
-            bars, provider_used = fetch_with_fallback(conn, ticker, start_date, today)
-            upsert_price_bars(conn, bars)
-            mark_success(conn, ticker, today, provider_used)
-            budget.record_usage(conn, "price", calls=1)
+            update = fetch_price_update(conn, ticker, stored_history.get(ticker), last_session)
+            upsert_price_bars(conn, update.bars)
+            mark_success(conn, ticker, update.bars[-1].date, update.provider)
+            budget.record_usage(conn, "price", calls=update.api_calls)
+            if update.reload_reason:
+                print(f"INFO: {ticker}: {update.reload_reason}, reloaded {len(update.bars)} bars")
+                reloaded += 1
             succeeded += 1
             consecutive_failures = 0
         except AllProvidersUnavailableError as exc:
@@ -224,11 +325,14 @@ def run(conn, job=None) -> dict:
         "processed": succeeded + failed,
         "succeeded": succeeded,
         "failed": failed,
+        "reloaded": reloaded,
         "skipped_reason": "",
         "stopped_early_reason": stopped_early_reason,
     }
     if job:
-        job.note(f"processed={summary['processed']} succeeded={succeeded} failed={failed}")
+        job.note(
+            f"processed={summary['processed']} succeeded={succeeded} failed={failed} reloaded={reloaded}"
+        )
         if stopped_early_reason:
             job.note(f"stopped_early: {stopped_early_reason}")
     return summary
