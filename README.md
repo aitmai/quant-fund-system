@@ -63,6 +63,8 @@ UPDATE ingestion_config SET active_provider = 'tiingo' WHERE data_type = 'price'
 - A ticker with missing sessions, or whose prices were restated by a split or
   dividend, has its whole history downloaded again on its next fetch. Nothing
   to run by hand.
+- Factor scoring fails instead of scoring when under 95% of active tickers have
+  complete history (`PRICE_HEALTH_MIN_COMPLETE_SHARE`).
 
 The default budget of 400 requests a day is below a ~500-ticker universe, so
 some tickers run a session behind. To keep them all current:

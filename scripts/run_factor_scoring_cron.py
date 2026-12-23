@@ -21,6 +21,7 @@ load_dotenv()
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring import run_factor_scoring
+from src.scoring.price_health import check_price_history
 
 
 def main() -> int:
@@ -36,6 +37,9 @@ def main() -> int:
 
     try:
         with JobRun(conn, stage="factor_scoring", run_type=run_type, triggered_by=args.triggered_by) as job:
+            health = check_price_history(conn, score_date)
+            print(health)
+            job.note(str(health))
             summary = run_factor_scoring.run(conn, job=job, score_date=score_date)
             print(f"Factor scoring summary: {summary}")
         return 0
