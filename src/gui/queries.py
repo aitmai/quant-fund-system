@@ -43,6 +43,8 @@ TRAILING_HORIZONS = [
     ("20 years", 365 * 20),
 ]
 
+MAX_SNAPSHOT_GAP_DAYS = 7  # covers a long weekend plus a missed run
+
 
 # ---------------------------------------------------------------- 11.1 Dashboard
 
@@ -132,31 +134,48 @@ def get_latest_portfolio_risk_snapshot(conn):
 
 # ---------------------------------------------------------------- 11.2 Returns
 
-def get_trailing_returns(conn):
-    """Portfolio vs S&P 500 return over each trailing horizon. A horizon
-    beyond the fund's actual track record renders 'Insufficient history'
-    rather than a fabricated number (DESIGN.md §11.2) — determined here by
-    checking whether a snapshot actually exists on/before that horizon's
-    start date, not just by whether the query returns a row."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT MIN(snapshot_date) AS earliest FROM portfolio_snapshots")
-        earliest_row = cur.fetchone()
-        earliest = earliest_row["earliest"] if earliest_row else None
+def _snapshot_at_horizon_start(snapshots, start):
+    """Last snapshot on or before `start`. None if there isn't one, or if it
+    is so much older than `start` that calling the result "1 month" would be
+    wrong (snapshots are run by hand, so gaps happen)."""
+    earlier = [s for s in snapshots if s["snapshot_date"] <= start]
+    if not earlier or (start - earlier[-1]["snapshot_date"]).days > MAX_SNAPSHOT_GAP_DAYS:
+        return None
+    return earlier[-1]
 
+
+def _return_between(start_snapshot, end_snapshot):
+    """Return between two snapshots, in percent. Both cumulative figures are
+    measured from fund inception, so they are divided, not subtracted."""
+    start_pct = start_snapshot["cumulative_return_pct"]
+    end_pct = end_snapshot["cumulative_return_pct"]
+    if start_pct is None or end_pct is None or start_pct <= -100:
+        return None
+    return ((1 + end_pct / 100) / (1 + start_pct / 100) - 1) * 100
+
+
+def get_trailing_returns(conn):
+    """Portfolio vs S&P 500 return over each trailing horizon, counted back
+    from the latest snapshot. A horizon with no snapshot near its start date
+    renders 'Insufficient history' rather than a fabricated number
+    (DESIGN.md §11.2)."""
+    with conn.cursor() as cur:
         cur.execute(
-            "SELECT * FROM portfolio_snapshots ORDER BY snapshot_date DESC LIMIT 1"
+            "SELECT snapshot_date, cumulative_return_pct FROM portfolio_snapshots ORDER BY snapshot_date"
         )
-        latest = cur.fetchone()
+        snapshots = cur.fetchall()
 
     results = []
-    today = date.today()
     for label, days in TRAILING_HORIZONS:
-        horizon_start = today - timedelta(days=days)
-        has_history = earliest is not None and earliest <= horizon_start
+        start = None
+        if snapshots:
+            start = _snapshot_at_horizon_start(
+                snapshots, snapshots[-1]["snapshot_date"] - timedelta(days=days)
+            )
         results.append({
             "label": label,
-            "has_history": has_history,
-            "portfolio_return_pct": latest["cumulative_return_pct"] if (has_history and latest) else None,
+            "has_history": start is not None,
+            "portfolio_return_pct": _return_between(start, snapshots[-1]) if start else None,
             # Benchmark comparison needs its own S&P 500 series, not yet
             # ingested anywhere in this schema — left None deliberately
             # rather than silently omitted, so the template can say so.
