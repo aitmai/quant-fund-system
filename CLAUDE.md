@@ -46,6 +46,7 @@ src/providers/               - Price + fundamentals providers, shared interface 
 src/universe/                 - Index constituent sourcing, diffing, liquidity filters
 src/ingestion/                 - Backfill-then-maintenance orchestration, budget tracking
 src/scoring/                   - Stage 2 factor scoring (momentum/low-vol/quality/value, z-scores)
+src/filtering/                 - Stage 4 accept/reject rules (correlation, sector limits)
 src/hedge/                     - Volatility/options hedge sleeve (Black-Scholes, VIX futures, sizing)
 src/gui/                       - Flask GUI (routes, queries, db)
 scripts/run_*_cron.py          - Entrypoints for each pipeline stage's cron job

@@ -59,10 +59,10 @@ sys.path.insert(0, ".")
 from dotenv import load_dotenv
 load_dotenv()
 
-import numpy as np
 import pandas as pd
 
 from src.db import get_connection
+from src.filtering.shortlist_filter import filter_shortlist
 from src.job_run import JobRun
 
 STAGE3_SHORTLIST_SIZE = int(os.environ.get("STAGE3_SHORTLIST_SIZE", "50"))
@@ -174,52 +174,17 @@ def main():
                 sectors = _fetch_sectors(cur, all_tickers)
                 returns = _fetch_returns_matrix(cur, all_tickers, score_date, CORRELATION_WINDOW_DAYS)
 
-            corr_matrix = returns.corr() if not returns.empty else pd.DataFrame()
-
-            # Running sector COUNT starts from what's actually held today —
-            # a sector already concentrated in the real book should count
-            # against new candidates from the same sector, same as the
-            # dollar-based version DESIGN.md describes would.
-            sector_counts = {}
-            for t in held_tickers:
-                sector = sectors.get(t)
-                if sector:
-                    sector_counts[sector] = sector_counts.get(sector, 0) + 1
-
-            accepted = []
-            results = []  # (ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank)
-
-            for ticker, p_outperform in candidates:
-                excluded_due_to = None
-                correlation_flag = False
-                sector_cap_flag = False
-
-                compare_against = accepted + held_tickers
-                has_history = ticker in returns.columns and returns[ticker].notna().sum() >= MIN_CORRELATION_HISTORY_DAYS - 1
-                if has_history and compare_against:
-                    correlations = corr_matrix.loc[ticker, [t for t in compare_against if t in corr_matrix.columns]].abs()
-                    if not correlations.empty and correlations.max() > CORRELATION_EXCLUSION_THRESHOLD:
-                        correlation_flag = True
-                        excluded_due_to = f"correlation ({correlations.idxmax()}, r={correlations.max():.2f})"
-                elif not has_history:
-                    job.note(f"{ticker}: insufficient price history for correlation check, sector cap still applied")
-
-                sector = sectors.get(ticker)
-                if excluded_due_to is None and sector:
-                    current_count = sector_counts.get(sector, 0)
-                    if current_count + 1 > MAX_NAMES_PER_SECTOR:
-                        sector_cap_flag = True
-                        excluded_due_to = f"sector_cap ({sector}, would be {current_count + 1} names > max {MAX_NAMES_PER_SECTOR})"
-
-                if excluded_due_to is None:
-                    accepted.append(ticker)
-                    if sector:
-                        sector_counts[sector] = sector_counts.get(sector, 0) + 1
-                    final_rank = len(accepted)
-                else:
-                    final_rank = None
-
-                results.append((ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank))
+            decisions = filter_shortlist(
+                candidates, held_tickers, sectors, returns,
+                max_names_per_sector=MAX_NAMES_PER_SECTOR,
+                correlation_threshold=CORRELATION_EXCLUSION_THRESHOLD,
+                min_history_days=MIN_CORRELATION_HISTORY_DAYS,
+            )
+            for d in decisions:
+                if not d.has_history:
+                    job.note(f"{d.ticker}: insufficient price history for correlation check, sector cap still applied")
+            accepted = [d for d in decisions if d.final_rank is not None]
+            excluded = [d for d in decisions if d.final_rank is None]
 
             with conn:
                 with conn.cursor() as cur:
@@ -228,7 +193,7 @@ def main():
                     # run_ml_ranking_cron.py's insert loop; see that
                     # script's comment for the full story.
                     cur.execute("DELETE FROM correlation_filtered_shortlist WHERE score_date = %s", (score_date,))
-                    for ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank in results:
+                    for d in decisions:
                         cur.execute(
                             """
                             INSERT INTO correlation_filtered_shortlist
@@ -241,22 +206,19 @@ def main():
                                     excluded_due_to = EXCLUDED.excluded_due_to,
                                     final_rank = EXCLUDED.final_rank
                             """,
-                            (ticker, score_date, correlation_flag, sector_cap_flag, excluded_due_to,
-                             final_rank, "cron", job.run_id),
+                            (d.ticker, score_date, d.correlation_flag, d.sector_cap_flag, d.excluded_due_to,
+                             d.final_rank, "cron", job.run_id),
                         )
 
             job.note(f"{len(accepted)}/{len(candidates)} candidates passed the filter")
             print(f"Filtered {len(candidates)} Stage 3 candidates -> {len(accepted)} passed")
             print("Accepted, in rank order:")
-            for ticker, _, _, _, final_rank in sorted(
-                (r for r in results if r[4] is not None), key=lambda r: r[4]
-            ):
-                print(f"  {final_rank:2d}. {ticker}")
-            excluded = [r for r in results if r[4] is None]
+            for d in accepted:
+                print(f"  {d.final_rank:2d}. {d.ticker}")
             if excluded:
                 print("Excluded:")
-                for ticker, _, _, excluded_due_to, _ in excluded:
-                    print(f"  {ticker:6s}  {excluded_due_to}")
+                for d in excluded:
+                    print(f"  {d.ticker:6s}  {d.excluded_due_to}")
     finally:
         conn.close()
 
