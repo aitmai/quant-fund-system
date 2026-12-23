@@ -167,11 +167,11 @@ h2 { font-size: 16px; color: var(--text-dim); text-transform: uppercase; letter-
 .pill.status-complete, .pill.status-success { background: rgba(63,191,127,0.12); color: var(--positive); }
 .pill.status-complete .pill-dot, .pill.status-success .pill-dot { background: var(--positive); }
 
-.pill.status-running, .pill.status-queued { background: rgba(232,163,61,0.12); color: var(--accent); }
-.pill.status-running .pill-dot, .pill.status-queued .pill-dot { background: var(--accent); }
+.pill.status-running, .pill.status-queued, .pill.status-degraded { background: rgba(232,163,61,0.12); color: var(--accent); }
+.pill.status-running .pill-dot, .pill.status-queued .pill-dot, .pill.status-degraded .pill-dot { background: var(--accent); }
 
-.pill.status-failed { background: rgba(229,72,77,0.12); color: var(--negative); }
-.pill.status-failed .pill-dot { background: var(--negative); }
+.pill.status-failed, .pill.status-skipped { background: rgba(229,72,77,0.12); color: var(--negative); }
+.pill.status-failed .pill-dot, .pill.status-skipped .pill-dot { background: var(--negative); }
 
 .pill.status-idle { background: rgba(76,87,97,0.15); color: var(--text-dim); }
 .pill.status-idle .pill-dot { background: var(--idle); }
@@ -200,8 +200,8 @@ h2 { font-size: 16px; color: var(--text-dim); text-transform: uppercase; letter-
   background: var(--surface);
 }
 .pipeline-node.status-complete .node-dot { background: var(--positive); border-color: var(--positive); box-shadow: 0 0 8px rgba(63,191,127,0.5); }
-.pipeline-node.status-running .node-dot { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 8px rgba(232,163,61,0.5); }
-.pipeline-node.status-failed .node-dot { background: var(--negative); border-color: var(--negative); box-shadow: 0 0 8px rgba(229,72,77,0.5); }
+.pipeline-node.status-running .node-dot, .pipeline-node.status-degraded .node-dot { background: var(--accent); border-color: var(--accent); box-shadow: 0 0 8px rgba(232,163,61,0.5); }
+.pipeline-node.status-failed .node-dot, .pipeline-node.status-skipped .node-dot { background: var(--negative); border-color: var(--negative); box-shadow: 0 0 8px rgba(229,72,77,0.5); }
 .pipeline-node.status-idle .node-dot { background: transparent; }
 
 .pipeline-node .node-label {

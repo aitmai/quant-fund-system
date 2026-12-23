@@ -28,9 +28,22 @@ class JobRun:
         self.run_id = f"{stage}-{uuid.uuid4().hex[:10]}"
         self.start_time = None
         self._notes = []
+        self.outcome = None  # None = did its work; otherwise 'skipped' or 'degraded'
 
     def note(self, text: str):
         self._notes.append(text)
+
+    def skip(self, reason: str):
+        """Nothing was done, for a reason someone has to fix (e.g. a missing
+        setting). Not for "nothing was due" or "daily budget used up" — those
+        are normal and stay 'complete'."""
+        self.outcome = "skipped"
+        self.note(reason)
+
+    def degrade(self, reason: str):
+        """The job ran, but got through only part of its work or none of it."""
+        self.outcome = "degraded"
+        self.note(reason)
 
     def __enter__(self):
         self.start_time = datetime.now(timezone.utc)
@@ -47,7 +60,7 @@ class JobRun:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         end_time = datetime.now(timezone.utc)
-        status = "failed" if exc_type else "complete"
+        status = "failed" if exc_type else (self.outcome or "complete")
         error_message = None
         if exc_type:
             error_message = f"{exc_type.__name__}: {exc_val}"

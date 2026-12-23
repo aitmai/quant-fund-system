@@ -230,5 +230,7 @@ def run(conn, job=None) -> dict:
     if job:
         job.note(f"processed={summary['processed']} succeeded={succeeded} failed={failed}")
         if stopped_early_reason:
-            job.note(f"stopped_early: {stopped_early_reason}")
+            job.degrade(f"stopped_early: {stopped_early_reason}")
+        elif failed and not succeeded:
+            job.degrade("every fetch failed")
     return summary

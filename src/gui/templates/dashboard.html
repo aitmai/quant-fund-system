@@ -64,7 +64,7 @@
       {% endif %}
     {% endfor %}
   </div>
-  <div class="hint">Green = ran successfully · Amber = running/attention · Red = failed · Gray = phase not built yet. <a href="{{ url_for('gui.pipeline') }}">Full pipeline runner &rarr;</a></div>
+  <div class="hint">Green = ran successfully · Amber = running, or only partly done · Red = failed or skipped · Gray = phase not built yet. <a href="{{ url_for('gui.pipeline') }}">Full pipeline runner &rarr;</a></div>
 </div>
 
 <div class="section grid grid-2">
