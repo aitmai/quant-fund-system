@@ -106,6 +106,13 @@ def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = No
         df["outperform_label"] = pd.Series(dtype=int)
         return df
 
+    # Drop rows with missing forward returns so NaN does not silently
+    # become False -> 0 (negative label) during rank().ge().astype(int).
+    df = df.dropna(subset=["forward_return_pct"]).copy()
+    if df.empty:
+        df["outperform_label"] = pd.Series(dtype=int)
+        return df
+
     # Cross-sectional top-decile rank WITHIN each month, across tickers.
     df["outperform_label"] = (
         df.groupby("month")["forward_return_pct"]
