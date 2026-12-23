@@ -1,0 +1,27 @@
+# Exit rules for the long sleeve (DESIGN.md §3). Run after Stage 3.
+#
+# Manual-trigger-only for now, like every newly built stage in this repo:
+# check a few runs against real positions, then add a schedule.
+name: daily-exit-rules
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check exit rules
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: python scripts/run_exit_rules_cron.py --manual --triggered-by github-actions
