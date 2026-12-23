@@ -32,6 +32,15 @@ from src.ingestion import fundamentals_ingestion, price_ingestion
 from src.job_run import JobRun
 
 
+def did_no_useful_work(job, summary) -> bool:
+    """True when the run should show red in GitHub Actions. A run that got
+    through part of its list is 'degraded' on the dashboard but still exits
+    0, because the rest is retried on the next scheduled run."""
+    if job.outcome == "skipped":
+        return True
+    return job.outcome == "degraded" and not summary["succeeded"]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the daily price/fundamentals ingestion cron.")
     parser.add_argument("--only", choices=["price", "fundamentals"], default=None)
@@ -49,6 +58,9 @@ def main() -> int:
                 with JobRun(conn, stage="ingestion_price", run_type=run_type, triggered_by=args.triggered_by) as job:
                     summary = price_ingestion.run(conn, job=job)
                     print(f"Price ingestion: {summary}")
+                if did_no_useful_work(job, summary):
+                    print(f"ERROR: price ingestion did no useful work (status: {job.outcome})", file=sys.stderr)
+                    exit_code = 1
             except Exception as exc:
                 print(f"ERROR: price ingestion job failed: {exc}", file=sys.stderr)
                 exit_code = 1
@@ -58,6 +70,9 @@ def main() -> int:
                 with JobRun(conn, stage="ingestion_fundamentals", run_type=run_type, triggered_by=args.triggered_by) as job:
                     summary = fundamentals_ingestion.run(conn, job=job)
                     print(f"Fundamentals ingestion: {summary}")
+                if did_no_useful_work(job, summary):
+                    print(f"ERROR: fundamentals ingestion did no useful work (status: {job.outcome})", file=sys.stderr)
+                    exit_code = 1
             except Exception as exc:
                 print(f"ERROR: fundamentals ingestion job failed: {exc}", file=sys.stderr)
                 exit_code = 1

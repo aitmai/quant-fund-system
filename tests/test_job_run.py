@@ -62,3 +62,32 @@ class TestJobRunRollbackSafety(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestJobRunOutcome(unittest.TestCase):
+    def _final_status(self, action):
+        conn = MagicMock()
+        cursor = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with JobRun(conn, stage="test_stage", run_type="manual") as job:
+            action(job)
+        update = [c for c in cursor.execute.call_args_list if "UPDATE job_runs" in c[0][0]][0]
+        _end_time, status, message, _run_id = update[0][1]
+        return status, message
+
+    def test_skip_is_not_logged_as_complete(self):
+        self.assertEqual(self._final_status(lambda j: j.skip("no key")), ("skipped", "notes: no key"))
+
+    def test_degrade_is_not_logged_as_complete(self):
+        self.assertEqual(self._final_status(lambda j: j.degrade("throttled")), ("degraded", "notes: throttled"))
+
+    def test_exception_still_wins_over_skip(self):
+        conn = MagicMock()
+        cursor = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        with self.assertRaises(RuntimeError):
+            with JobRun(conn, stage="test_stage", run_type="manual") as job:
+                job.skip("no key")
+                raise RuntimeError("boom")
+        update = [c for c in cursor.execute.call_args_list if "UPDATE job_runs" in c[0][0]][0]
+        self.assertIn("failed", update[0][1])

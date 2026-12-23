@@ -157,7 +157,7 @@ def run(conn, job=None) -> dict:
         msg = f"Fundamentals ingestion skipped: {exc}"
         print(msg, file=sys.stderr)
         if job:
-            job.note(msg)
+            job.skip(msg)
         return {
             "processed": 0,
             "succeeded": 0,
@@ -231,5 +231,7 @@ def run(conn, job=None) -> dict:
             f"failed={failed} skipped_no_cik={skipped_no_cik}"
         )
         if stopped_early_reason:
-            job.note(f"stopped_early: {stopped_early_reason}")
+            job.degrade(f"stopped_early: {stopped_early_reason}")
+        elif failed and not succeeded:
+            job.degrade("every fetch failed")
     return summary
