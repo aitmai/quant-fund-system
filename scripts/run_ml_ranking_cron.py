@@ -36,19 +36,26 @@ from src.job_run import JobRun
 from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_monthly_features
 
 
-def _load_latest_model(cur):
+def _load_model_for(cur, score_date):
+    """The model trained on the most recent data that was available on
+    score_date. Not simply the last one trained: a research retrain with a
+    past --as-of-date must not take over live ranking, and a past score
+    date must not be ranked by a model that has seen what came after it."""
     cur.execute(
         """
         SELECT model_version, model_blob, feature_names
         FROM ml_models
-        ORDER BY trained_at DESC
+        WHERE COALESCE(trained_as_of, trained_at::date) <= %s
+        ORDER BY COALESCE(trained_as_of, trained_at::date) DESC, trained_at DESC
         LIMIT 1
-        """
+        """,
+        (score_date,),
     )
     row = cur.fetchone()
     if not row:
         print(
-            "ERROR: no model found in ml_models. Run scripts/train_ml_ranking_model.py first.",
+            f"ERROR: no model in ml_models was trained as of {score_date} or earlier. "
+            f"Run scripts/train_ml_ranking_model.py --as-of-date {score_date} first.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -66,6 +73,22 @@ def _load_latest_model(cur):
     return model_version, pipeline
 
 
+def _tickers_in_latest_scoring(cur, score_date):
+    """Tickers scored on the latest Stage 2 date. Monthly features average
+    every score in the month, so a stock removed from the universe mid-month
+    still has features, and would still be ranked and picked. Stage 2 only
+    scores active tickers, which makes its latest date the right membership
+    list for past score dates too (universe.is_active is today's only)."""
+    cur.execute(
+        """
+        SELECT DISTINCT ticker FROM factor_scores
+        WHERE score_date = (SELECT MAX(score_date) FROM factor_scores WHERE score_date <= %s)
+        """,
+        (score_date,),
+    )
+    return {row[0] for row in cur.fetchall()}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Score today's candidates against the latest Stage 3 model.")
     parser.add_argument("--score-date", help="Score as of this date, YYYY-MM-DD. Defaults to today.")
@@ -76,7 +99,8 @@ def main():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            model_version, pipeline = _load_latest_model(cur)
+            model_version, pipeline = _load_model_for(cur, score_date)
+            current_tickers = _tickers_in_latest_scoring(cur, score_date)
 
         with JobRun(conn, stage="ml_ranking", run_type="cron", triggered_by=args.triggered_by) as job:
             features = fetch_monthly_features(conn, score_date, months_back=1)
@@ -90,6 +114,16 @@ def main():
                 sys.exit(1)
             latest_month = features["month"].max()
             features = features[features["month"] == latest_month].copy()
+
+            dropped = sorted(set(features["ticker"]) - current_tickers)
+            if dropped:
+                features = features[features["ticker"].isin(current_tickers)].copy()
+                message = f"not ranked, missing from the latest factor scoring: {', '.join(dropped)}"
+                print(message)
+                job.note(message)
+            if features.empty:
+                print(f"ERROR: no ticker from the latest factor scoring has features on/before {score_date}.", file=sys.stderr)
+                sys.exit(1)
 
             X = features[FEATURE_COLUMNS]
             p_outperform = pipeline.predict_proba(X)[:, 1]

@@ -122,14 +122,14 @@ def main():
                     cur.execute(
                         """
                         INSERT INTO ml_models
-                            (model_version, trained_at, model_type, retrain_mode, training_window_months,
+                            (model_version, trained_at, trained_as_of, model_type, retrain_mode, training_window_months,
                              feature_names, coefficients, intercept, training_row_count,
                              training_month_range_start, training_month_range_end, model_blob,
                              run_type, run_id, notes)
-                        VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
-                            model_version, MODEL_TYPE, RETRAIN_MODE, TRAINING_WINDOW_MONTHS,
+                            model_version, as_of_date, MODEL_TYPE, RETRAIN_MODE, TRAINING_WINDOW_MONTHS,
                             json.dumps(FEATURE_COLUMNS), json.dumps(coefficients), intercept, len(dataset),
                             dataset["month"].min(), dataset["month"].max(), model_blob,
                             "manual", job.run_id,
