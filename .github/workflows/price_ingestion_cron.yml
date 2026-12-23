@@ -31,6 +31,10 @@ on:
     - cron: "17 * * * *"
   workflow_dispatch: {}
 
+# A slow run must not overlap the next hourly one and fetch the same tickers.
+concurrency:
+  group: price-ingestion
+
 jobs:
   ingest-price:
     runs-on: ubuntu-latest

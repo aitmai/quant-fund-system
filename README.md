@@ -56,6 +56,20 @@ Default: `yfinance` (no API key needed). Switch to Tiingo by setting
 UPDATE ingestion_config SET active_provider = 'tiingo' WHERE data_type = 'price';
 ```
 
+### Keeping price history complete
+
+- Only completed US sessions are stored, and `last_fetched_date` is the newest
+  bar actually stored. When the job runs doesn't matter.
+- A ticker with missing sessions, or whose prices were restated by a split or
+  dividend, has its whole history downloaded again on its next fetch. Nothing
+  to run by hand.
+
+The default budget of 400 requests a day is below a ~500-ticker universe, so
+some tickers run a session behind. To keep them all current:
+```sql
+UPDATE ingestion_config SET daily_budget = 600 WHERE data_type = 'price';
+```
+
 ## Fundamentals data provider
 
 Fundamentals ingestion (`src/providers/sec_edgar_provider.py`) uses **SEC

@@ -6,7 +6,8 @@ name: daily-ingestion
 
 on:
   schedule:
-    # 13:30 UTC = after US market close settles, before next day's cron stacks up.
+    # 13:30 UTC = around the US open. Any hour is safe for prices: ingestion
+    # only stores sessions that have already closed.
     # Runs every day (not just weekdays) since fundamentals/maintenance work
     # doesn't strictly need to skip weekends, and skipping adds complexity for
     # negligible budget savings.
