@@ -15,6 +15,15 @@ contribution from every position, hence "risk-parity" — a volatile
 stock gets a smaller dollar bet so its RISK contribution matches a calm
 stock's larger dollar bet).
 
+Daily budget (DESIGN.md §1: "~$1,000/day"):
+    The formula above sizes ONE stock. Applied to DAILY_PICKS_COUNT
+    stocks it recommends several times the daily amount the design
+    describes. So when the day's sizes add up to more than
+    DAILY_LONG_BUDGET_DOLLARS, all of them are scaled down by the same
+    factor. Equal scaling keeps the risk-parity ratios between picks.
+    Sizes are never scaled UP: a volatile day may spend less than the
+    budget, which is what volatility targeting is meant to do.
+
 Realized vol reuses src/hedge/volatility.py's daily_returns_pct() +
 realized_volatility_annualized() unchanged — same trailing-21-day
 annualized-decimal calculation already built and verified for the hedge
@@ -32,13 +41,13 @@ other phase addenda):
     handful of days/year), worth fixing once a holiday calendar is
     actually wired in somewhere in this codebase rather than adding a
     hardcoded holiday list here.
-  - `position_size` and `dollar_allocated` are set to the SAME computed
-    value. DESIGN.md's schema has both columns but only specifies one
-    formula ("Position_size = ..."), with no stated distinction or
-    further transformation (rounding, capping) between "the computed
-    size" and "the actually allocated dollars" — until such a rule is
-    specified, duplicating the one number into both columns is more
-    honest than inventing an unstated adjustment.
+  - `position_size` is the raw formula result; `dollar_allocated` is
+    that number after the daily budget. They are equal on days when the
+    budget is not reached.
+  - The budget covers one run's picks. It does not subtract picks
+    already marked `executed` for the same trade_date, because nothing
+    sets that flag yet (see the delete step in main()). Once something
+    does, a rerun should only spend what is left of the day's budget.
   - A candidate Stage 4 accepted but with insufficient price_history to
     compute a realized vol (fewer than 21 trading days) is excluded
     here rather than sized with a fabricated number — logged via
@@ -51,6 +60,7 @@ Usage:
 """
 
 import argparse
+import math
 import os
 import sys
 from datetime import date, timedelta
@@ -66,6 +76,7 @@ from src.job_run import JobRun
 
 BASE_DOLLAR_AMOUNT = float(os.environ.get("RISK_SIZING_BASE_DOLLAR_AMOUNT", "1000"))
 TARGET_VOLATILITY = float(os.environ.get("RISK_SIZING_TARGET_VOLATILITY", "0.15"))  # DESIGN.md default, ~S&P 500 long-run vol
+DAILY_LONG_BUDGET_DOLLARS = float(os.environ.get("DAILY_LONG_BUDGET_DOLLARS", "1000"))  # DESIGN.md §1, total across all of a day's picks
 REALIZED_VOL_WINDOW_DAYS = 21  # matches src/hedge/volatility.py's own default (~1 trading month)
 DAILY_PICKS_COUNT = int(os.environ.get("DAILY_PICKS_COUNT", "10"))
 PRICE_HISTORY_LOOKBACK_DAYS = 60  # calendar-day buffer so 21 TRADING days of history is available even across weekends
@@ -78,6 +89,20 @@ def _next_trading_day(as_of: date) -> date:
     while next_day.weekday() >= 5:  # 5=Saturday, 6=Sunday
         next_day += timedelta(days=1)
     return next_day
+
+
+def apply_daily_budget(position_sizes, budget):
+    """Dollar allocations for one day's picks, in the same order.
+
+    Scales every size by the same factor when their total is above
+    `budget`; returns them unchanged otherwise."""
+    if not (math.isfinite(budget) and budget > 0):
+        raise ValueError(f"daily budget must be a positive number, got {budget}")
+    total = sum(position_sizes)
+    if total <= budget:
+        return list(position_sizes)
+    scale = budget / total
+    return [size * scale for size in position_sizes]
 
 
 def _fetch_stage4_accepted(cur, score_date):
@@ -162,6 +187,8 @@ def main():
                 print("ERROR: no candidates could be sized (no realized_vol computable for any of them).", file=sys.stderr)
                 sys.exit(1)
 
+            allocations = apply_daily_budget([s[3] for s in sized], DAILY_LONG_BUDGET_DOLLARS)
+
             with conn:
                 with conn.cursor() as cur:
                     # Delete existing UNEXECUTED rows for this trade_date
@@ -179,7 +206,7 @@ def main():
                         "DELETE FROM daily_picks WHERE trade_date = %s AND executed = FALSE",
                         (trade_date,),
                     )
-                    for ticker, final_rank, realized_vol, position_size in sized:
+                    for (ticker, final_rank, realized_vol, position_size), dollars in zip(sized, allocations):
                         cur.execute(
                             """
                             INSERT INTO daily_picks
@@ -193,13 +220,19 @@ def main():
                                     dollar_allocated = EXCLUDED.dollar_allocated
                             """,
                             (ticker, trade_date, position_size, TARGET_VOLATILITY, realized_vol,
-                             position_size, "cron", job.run_id),
+                             dollars, "cron", job.run_id),
                         )
 
             job.note(f"sized {len(sized)}/{len(accepted)} accepted candidates for trade_date {trade_date}")
             print(f"Sized {len(sized)}/{len(accepted)} accepted candidates for trade_date {trade_date}:")
-            for ticker, final_rank, realized_vol, position_size in sized:
-                print(f"  {final_rank:2d}. {ticker:6s}  realized_vol={realized_vol:.3f}  ${position_size:,.2f}")
+            for (ticker, final_rank, realized_vol, position_size), dollars in zip(sized, allocations):
+                print(f"  {final_rank:2d}. {ticker:6s}  realized_vol={realized_vol:.3f}  "
+                      f"raw=${position_size:,.2f}  allocated=${dollars:,.2f}")
+            raw_total, allocated_total = sum(s[3] for s in sized), sum(allocations)
+            summary = (f"allocated ${allocated_total:,.2f} of ${DAILY_LONG_BUDGET_DOLLARS:,.2f} daily budget "
+                       f"(raw sizes total ${raw_total:,.2f})")
+            job.note(summary)
+            print(summary)
     finally:
         conn.close()
 
