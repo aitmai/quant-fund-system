@@ -109,6 +109,28 @@ def _fetch_price_history_for_labeling(conn, tickers, min_date: date, max_date: d
     return df
 
 
+def _fetch_existing_labels_for_dates(conn, score_dates, horizon: int) -> pd.DataFrame:
+    """Fetches already-computed forward returns for affected score_dates so
+    incremental reruns rank newly computable tickers against the full
+    cross-sectional cohort rather than only against each other."""
+    if not score_dates:
+        return pd.DataFrame(columns=["ticker", "score_date", "forward_return_pct"])
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT ticker, score_date, forward_return_pct
+            FROM training_labels
+            WHERE score_date = ANY(%s) AND horizon_trading_days = %s
+            """,
+            (list(score_dates), horizon),
+        )
+        rows = cur.fetchall()
+    df = pd.DataFrame(rows, columns=["ticker", "score_date", "forward_return_pct"])
+    if not df.empty:
+        df["forward_return_pct"] = df["forward_return_pct"].astype(float)
+    return df
+
+
 def _forward_return_for_ticker(ticker_prices: Optional[pd.DataFrame], score_date: date, horizon: int) -> Optional[float]:
     """ticker_prices: that ticker's own price rows only, sorted by date,
     index reset to 0..n-1. Finds the nearest AT-OR-BEFORE score_date as
@@ -128,7 +150,7 @@ def _forward_return_for_ticker(ticker_prices: Optional[pd.DataFrame], score_date
         return None  # forward window hasn't concluded yet
     start_price = ticker_prices.loc[start_idx, "price"]
     end_price = ticker_prices.loc[end_idx, "price"]
-    if pd.isna(start_price) or start_price == 0 or pd.isna(end_price):
+    if pd.isna(start_price) or start_price <= 0 or pd.isna(end_price):
         return None
     return (end_price - start_price) / start_price * 100.0
 
@@ -164,13 +186,22 @@ def compute_labels(conn, horizon: int = None) -> dict:
     if computable.empty:
         return {"candidates": len(results_df), "labeled": 0, "not_yet_computable": not_yet_computable}
 
-    # Cross-sectional top-decile ranking WITHIN each score_date cohort —
-    # "outperform" is always relative to that week's peer group, never an
-    # absolute return threshold.
-    computable["percentile_rank"] = computable.groupby("score_date")["forward_return_pct"].rank(pct=True)
-    computable["outperform_label"] = (computable["percentile_rank"] >= TOP_DECILE_THRESHOLD).astype(int)
+    affected_dates = computable["score_date"].unique().tolist()
+    existing = _fetch_existing_labels_for_dates(conn, affected_dates, horizon)
 
-    _upsert_training_labels(conn, computable, horizon)
+    if existing.empty:
+        cohort = computable
+    else:
+        cohort = pd.concat([existing, computable], ignore_index=True)
+        cohort = cohort.drop_duplicates(subset=["ticker", "score_date"], keep="last")
+
+    # Cross-sectional top-decile ranking WITHIN each score_date's full cohort —
+    # combining existing + newly computable tickers prevents a late-arriving
+    # ticker from being ranked against itself and falsely labeled outperform=1.
+    cohort["percentile_rank"] = cohort.groupby("score_date")["forward_return_pct"].rank(pct=True)
+    cohort["outperform_label"] = (cohort["percentile_rank"] >= TOP_DECILE_THRESHOLD).astype(int)
+
+    _upsert_training_labels(conn, cohort, horizon)
     return {"candidates": len(results_df), "labeled": len(computable), "not_yet_computable": not_yet_computable}
 
 
