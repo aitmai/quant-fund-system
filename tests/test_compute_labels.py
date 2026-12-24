@@ -76,6 +76,14 @@ class TestForwardReturnForTicker(unittest.TestCase):
         result = compute_labels._forward_return_for_ticker(df, date(2026, 1, 1), horizon=1)
         self.assertIsNone(result)
 
+    def test_negative_start_price_returns_none(self):
+        dates = [date(2026, 1, 1), date(2026, 1, 2)]
+        prices = [-10.0, 100.0]
+        df = _price_series("AAA", dates, prices)
+
+        result = compute_labels._forward_return_for_ticker(df, date(2026, 1, 1), horizon=1)
+        self.assertIsNone(result)
+
 
 class TestComputeLabels(unittest.TestCase):
     def _fake_conn_with_pending(self, pending_rows):
@@ -93,9 +101,13 @@ class TestComputeLabels(unittest.TestCase):
         mock_fetch_prices.assert_not_called()
 
     @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch(
+        "src.scoring.compute_labels._fetch_existing_labels_for_dates",
+        return_value=pd.DataFrame(columns=["ticker", "score_date", "forward_return_pct"]),
+    )
     @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
     def test_top_decile_label_is_relative_to_that_score_dates_cohort_not_global(
-        self, mock_fetch_prices, mock_upsert
+        self, mock_fetch_prices, mock_fetch_existing, mock_upsert
     ):
         # 10 tickers, same score_date. Forward returns spread 1%..10% —
         # with TOP_DECILE_THRESHOLD=0.90, only the single best performer
@@ -124,9 +136,13 @@ class TestComputeLabels(unittest.TestCase):
         self.assertEqual(worst_performer["outperform_label"], 0)
 
     @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch(
+        "src.scoring.compute_labels._fetch_existing_labels_for_dates",
+        return_value=pd.DataFrame(columns=["ticker", "score_date", "forward_return_pct"]),
+    )
     @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
     def test_not_yet_computable_tickers_excluded_from_upsert_not_labeled_zero(
-        self, mock_fetch_prices, mock_upsert
+        self, mock_fetch_prices, mock_fetch_existing, mock_upsert
     ):
         # A ticker with no forward window concluded yet must be counted
         # as "not_yet_computable", NOT silently upserted with a fabricated
@@ -151,6 +167,35 @@ class TestComputeLabels(unittest.TestCase):
 
         upserted_df = mock_upsert.call_args[0][1]
         self.assertNotIn("TOOSOON", upserted_df["ticker"].values)
+
+    @patch("src.scoring.compute_labels._upsert_training_labels")
+    @patch("src.scoring.compute_labels._fetch_existing_labels_for_dates")
+    @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
+    def test_incremental_rerun_ranks_against_existing_cohort_not_pending_subset(
+        self, mock_fetch_prices, mock_fetch_existing, mock_upsert
+    ):
+        # 9 tickers for 2026-01-01 were already labeled with returns +1%..+9%.
+        # A single late-arriving ticker ("LATE") has a -40% return.
+        # Ranking against only the pending subset would give LATE percentile=1.0
+        # (outperform_label=1); ranking against the full cohort must give 0.
+        score_date = date(2026, 1, 1)
+        conn, _ = self._fake_conn_with_pending([("LATE", score_date)])
+
+        mock_fetch_existing.return_value = pd.DataFrame(
+            [{"ticker": f"T{i}", "score_date": score_date, "forward_return_pct": float(i + 1)} for i in range(9)]
+        )
+        mock_fetch_prices.return_value = _price_series(
+            "LATE", [date(2026, 1, 1), date(2026, 1, 2)], [100.0, 60.0]
+        )
+
+        summary = compute_labels.compute_labels(conn, horizon=1)
+
+        self.assertEqual(summary, {"candidates": 1, "labeled": 1, "not_yet_computable": 0})
+        upserted_df = mock_upsert.call_args[0][1]
+        late_row = upserted_df[upserted_df["ticker"] == "LATE"].iloc[0]
+        self.assertEqual(late_row["outperform_label"], 0)
+        top_row = upserted_df[upserted_df["ticker"] == "T8"].iloc[0]
+        self.assertEqual(top_row["outperform_label"], 1)
 
 
 if __name__ == "__main__":
