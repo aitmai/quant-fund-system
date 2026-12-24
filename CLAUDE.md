@@ -164,6 +164,7 @@ Secrets in GitHub Actions and Render — never in code or YAML.
 | `FUNDAMENTALS_STALENESS_DAYS` | No | Default `80` |
 | `FUNDAMENTALS_REQUEST_DELAY_SECONDS` | No | Default `0.2` — EDGAR's real limit is 10 req/sec SEC-wide (not per-key); default stays comfortably under that |
 | `FUNDAMENTALS_MAX_CONSECUTIVE_FAILURES` | No | Default `15` — same early-stop protection as price ingestion |
+| `DAILY_LONG_BUDGET_DOLLARS` | No | Default `1000` — the most Stage 5 allocates per day across ALL picks (DESIGN.md §1). Sizes are scaled down together when they total more |
 | `HEDGE_SLEEVE_NAV_PLACEHOLDER` | No | Default `1000000` — stands in for real NAV until Phase 7 (Trade Tracking & Positions) exists; replace with real fund size once available |
 
 **Note:** daily ingestion budgets themselves (price=400/day, fundamentals=

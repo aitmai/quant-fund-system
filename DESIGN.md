@@ -70,6 +70,7 @@ This is a **systematic rules-based strategy**, not a purely statistical "quant m
 - **Computes:** `Position_size = Base_$1000 × (Target_vol / Stock_realized_vol)`. Default **target volatility = 15% annualized** (roughly in line with the S&P 500's own long-run volatility — a neutral starting point).
   - Higher target vol → larger dollar allocations, more aggressive, higher swings.
   - Lower target vol → smaller allocations across the board, smoother but more conservative.
+- **Daily budget:** the formula sizes one stock. When a day has several picks and their sizes total more than `DAILY_LONG_BUDGET_DOLLARS` (default $1,000, the daily amount in §1), all of them are scaled down by the same factor, which keeps the risk-parity ratios. Sizes are never scaled up. `daily_picks.position_size` keeps the raw size and `dollar_allocated` holds the budgeted one.
 - **Output:** Final daily dollar allocation to the top name(s).
 - **Cadence:** Daily cron, before market open + manual GUI trigger.
 
