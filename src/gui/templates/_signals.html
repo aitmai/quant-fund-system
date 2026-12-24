@@ -1,0 +1,104 @@
+<section id="signals" class="card section">
+  <div class="between">
+    <div><h2>Signal intelligence</h2>
+      <div class="sub">{% if signals.current_date %}Top 10 · {{ signals.current_date.strftime('%d %b %Y') }}{% if signals.previous_date %} vs {{ signals.previous_date.strftime('%d %b %Y') }}{% endif %}{% else %}No completed rankings available{% endif %}</div>
+    </div>
+    {% if signals.rows %}
+    <div class="buttons" id="filters" role="group" aria-label="Filter ranking changes">
+      {% for key,label in [('all','All'),('current','Top 10'),('in','Entered'),('out','Exited')] %}
+        {% if loop.index <= 2 or signals.retention is not none %}
+        <button type="button" data-show="{{ key }}" aria-pressed="{{ 'true' if loop.first else 'false' }}">{{ label }}</button>
+        {% endif %}
+      {% endfor %}
+    </div>
+    {% endif %}
+  </div>
+  {% if signals.previous_date and (signals.added or signals.removed) %}
+    <div class="notice" role="note"><b>Coverage changed.</b> {{ signals.current_count }} stocks ranked on {{ signals.current_date }} compared with {{ signals.previous_count }} on {{ signals.previous_date }}. {{ signals.shared }} ranked on both dates, {{ signals.added }} only on the latest and {{ signals.removed }} only on the previous date.</div>
+  {% endif %}
+  {% if signals.retention is not none and signals.current_count <= 10 and signals.previous_count <= 10 %}
+    <div class="notice">Every ranked stock qualified on both dates. Retention only measures how many names stayed in the dataset.</div>
+  {% endif %}
+  {% if signals.warnings %}<div class="notice">{{ signals.warnings|join(' ') }}</div>{% endif %}
+  {% if signals.rows %}
+    <div class="stats">
+      {% for label,value in [('New entrants',signals.entrants),('Dropped out',signals.exits),('Top 10 retention','%.0f%%'|format(signals.retention) if signals.retention is not none else none),('Stocks ranked',signals.current_count)] %}
+       <div><span>{{ label }}</span><strong>{{ value if value is not none else '—' }}</strong></div>
+      {% endfor %}
+    </div>
+    <div class="table-note sub">{% if signals.retention is not none and not signals.added and not signals.removed %}Same {{ signals.shared }} stocks on both dates. {% endif %}Select a ticker to explain its rank change. Frequency counts top 10 appearances on dates with a score.</div>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Signal movement table">
+      <table class="ranks">
+        <thead><tr><th>Stock</th><th>Rank</th><th>Previous</th><th>Change</th><th>Model score</th><th>Top 10 frequency</th><th>Rank trend</th></tr></thead>
+        {% for r in signals.rows %}
+          <tbody data-groups="all {{ 'current' if r.in_top }} {{ r.membership or '' }}">
+            <tr>
+              <th scope="row">
+                <button type="button" class="ticker" aria-expanded="false" aria-controls="history-{{ loop.index }}">{{ r.ticker }}</button>
+                {% if r.membership %}<small class="membership">{{ r.membership|capitalize }}</small>{% endif %}
+              </th>
+              <td>{{ r.current_rank or '—' }}</td><td>{{ r.previous_rank or '—' }}</td>
+              <td class="{{ 'positive' if r.change and r.change > 0 else 'negative' if r.change and r.change < 0 }}">{{ '—' if r.change is none else '↑ ' ~ r.change if r.change > 0 else '↓ ' ~ -r.change if r.change < 0 else '0' }}</td>
+              <td>{{ '{:.2f}%'.format(r.score*100) if r.score is number else '—' }}</td>
+              <td>{{ r.appearances }} / {{ r.observations }}</td>
+              <td><svg width="88" height="28" viewBox="0 0 88 28" aria-label="Rank history, oldest first" role="img">
+                {% set max_rank = [r.history|select|list|max, 2]|max %}
+                {% set ns=namespace(y=none) %}
+                {% for rank in r.history|reverse %}
+                  {% set x=4+20*loop.index0 %}
+                  {% if rank %}
+                    {% set y=3+22*(rank-1)/(max_rank - 1) %}
+                    {% if ns.y is not none %}<line x1="{{ x-20 }}" y1="{{ ns.y }}" x2="{{ x }}" y2="{{ y }}" stroke="currentColor" stroke-width="1.75"/>{% endif %}
+                    <circle cx="{{ x }}" cy="{{ y }}" r="2.5" fill="currentColor"/>{% set ns.y=y %}
+                  {% else %}{% set ns.y=none %}{% endif %}
+                {% endfor %}
+              </svg></td>
+            </tr>
+            <tr id="history-{{ loop.index }}" hidden><td colspan="7">
+              <b>{{ r.ticker }} · {{ r.status|capitalize }}</b>
+              <div class="rank-breakdown">
+                {% if r.change is none %}
+                  Two observed ranks are needed to explain movement.
+                {% else %}
+                  Rank {{ r.previous_rank }} → {{ r.current_rank }}.
+                  <b>{{ '%+d'|format(r.peer_change) if r.peer_change else 0 }}</b> among {{ signals.shared }} shared stocks.
+                  {% if signals.added or signals.removed %}
+                    <b>{{ '%+d'|format(r.coverage_change) if r.coverage_change else 0 }}</b> from stocks ranked on only one date.
+                    {% if r.change and not r.peer_change %}
+                      The entire move came from the change in coverage.
+                    {% elif not r.change and r.peer_change %}
+                      The two effects cancelled out.
+                    {% endif %}
+                  {% endif %}
+                  {% if r.score_delta is none %}
+                    Score comparison unavailable because the model changed or could not be verified.
+                  {% elif r.score_delta == 0 %}
+                    Model score unchanged.
+                  {% elif (r.score_delta|abs) * 100 < 1 %}
+                    Model score {{ 'up' if r.score_delta > 0 else 'down' }} by less than 0.01 percentage points.
+                  {% else %}
+                    Model score {{ '{:+.2f}'.format(r.score_delta) }} percentage points.
+                  {% endif %}
+                {% endif %}
+              </div>
+              {% for d in signals.dates %}<span>{{ d }} · {{ '#' ~ r.history[loop.index0] if r.history[loop.index0] else 'Not ranked' }}</span>{% endfor %}
+            </td></tr>
+          </tbody>
+        {% endfor %}
+      </table>
+    </div>
+    <p id="no-matches" hidden role="status">No matching changes for this period.</p>
+    <details><summary>How rankings are calculated</summary>
+      Higher stored probabilities rank first. Ties use ticker order. Change is previous rank minus current rank.
+      To isolate movement among peers, we rank only stocks scored on both dates. The remaining change
+      equals the difference in how many stocks ranked on just one date were ahead. Positive values mean a move up.
+      Model scores are compared only for the same known model version.
+      Entered and exited refer to top 10 membership. Missing ranks can change membership and have no numeric movement.
+      Retention is the share of the prior top 10 still present. Frequency counts top 10 appearances over observed ranks
+      on up to five completed dates. History uses a separate scale per stock.
+      <p>Current model · {{ signals.current_model or 'Unknown' }} • Previous model · {{ signals.previous_model or 'Unavailable' }}</p>
+    </details>
+  {% else %}
+    <div class="empty-state">Check the <a class="link" href="{{ url_for('gui.pipeline') }}">ML ranking stage</a> for a completed run with valid scores.</div>
+  {% endif %}
+</section>

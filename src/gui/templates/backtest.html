@@ -8,6 +8,7 @@
   <h2>Queue a new backtest</h2>
   <div class="hint" style="margin-bottom:14px;">Phase 10 (the year-segmented GitHub Actions execution engine) hasn't been built yet — this queues real rows for when it is. Nothing executes on submit.</div>
   <form method="post" action="{{ url_for('gui.backtest_queue') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="grid grid-3">
       <div class="field"><label>Run name</label><input type="text" name="run_name" placeholder="e.g. baseline-2019-2025"></div>
       <div class="field"><label>Start date</label><input type="date" name="start_date" required></div>
