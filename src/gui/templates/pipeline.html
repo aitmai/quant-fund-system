@@ -18,6 +18,7 @@
           <td>
             {% if s.stage == "factor_scoring" %}
               <form method="post" action="{{ url_for('gui.pipeline_run_factor_scoring') }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="btn btn-sm btn-primary" type="submit">Run now</button>
               </form>
             {% else %}
@@ -67,7 +68,7 @@
             <td>{{ r.run_type }}</td>
             <td><span class="pill status-{{ r.status }}"><span class="pill-dot"></span>{{ r.status }}</span></td>
             <td class="mono">{{ r.start_time.strftime('%Y-%m-%d %H:%M') if r.start_time else "—" }}</td>
-            <td style="max-width:260px;white-space:normal;">{{ r.error_message or "—" }}</td>
+            <td style="max-width:260px;white-space:normal;">{{ "See operator logs" if r.error_message else "—" }}</td>
           </tr>
         {% endfor %}
       </table>

@@ -6,11 +6,11 @@
   <title>{% block title %}Quant Fund System{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('gui.static', filename='css/style.css') }}">
 </head>
-<body>
-  <nav class="nav-bar">
+<body{% if config.DEMO %} data-preview{% endif %}>
+  <nav class="nav-bar" aria-label="Workspace">
     <span class="nav-brand">AIDITORIAL / QUANT-FUND</span>
     {% for endpoint, label in nav_items %}
-      <a class="nav-tab {% if request.endpoint == endpoint %}active{% endif %}" href="{{ url_for(endpoint) }}">{{ label }}</a>
+      <a {% if request.endpoint == endpoint %}aria-current="page"{% endif %} class="nav-tab {% if request.endpoint == endpoint %}active{% endif %}" href="{{ url_for(endpoint) }}">{{ label }}</a>
     {% endfor %}
   </nav>
 
@@ -23,7 +23,9 @@
       {% endif %}
     {% endwith %}
 
+    {% if config.DEMO %}<div class="preview-label">Sample data · Read only</div>{% endif %}
     {% block content %}{% endblock %}
   </div>
+  <script src="{{ url_for('gui.static', filename='workspace.js') }}" defer></script>
 </body>
 </html>

@@ -27,6 +27,6 @@ def get_db_connection():
     if not database_url:
         raise DatabaseUnavailable("DATABASE_URL is not set. See .env.example.")
     try:
-        return psycopg2.connect(database_url, cursor_factory=psycopg2.extras.RealDictCursor)
+        return psycopg2.connect(database_url, connect_timeout=5, cursor_factory=psycopg2.extras.RealDictCursor)
     except Exception as exc:
-        raise DatabaseUnavailable(f"Could not connect to Supabase: {exc}") from exc
+        raise DatabaseUnavailable("Database unavailable. Check the server configuration and try again.") from exc

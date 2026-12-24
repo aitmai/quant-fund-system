@@ -1,9 +1,87 @@
 # quant-fund-system — aitmai
 
-Phase 0 build scaffold for the systematic $1,000,000 fund design in
-[`DESIGN.md`](./DESIGN.md). See [`SETUP.md`](./SETUP.md) to get the Phase 0
-milestone (GitHub Actions → Supabase, one row written to `job_runs`) running
-end to end.
+Research dashboard for the systematic fund in [DESIGN.md](DESIGN.md).
+The original [setup](SETUP.md) covers ingestion and hosted services.
+
+## Review ranking changes
+
+Start with Python 3.12, the packages in requirements.txt and an isolated
+PostgreSQL database with migrations 001 through 005 applied in order.
+Set DATABASE_URL to that database, run `python app.py` and open
+http://127.0.0.1:5000/#signals. This release needs no new migration,
+provider key or scoring job to inspect existing results. Empty databases
+show setup guidance. Keep the development server local.
+
+### Access and setup
+
+Use the default single process on 127.0.0.1 for local testing. Local
+sessions reset on restart. Do not forward the local port through a proxy.
+For a shared server set QUANT_SHARED=1. Render selects shared mode
+automatically. Set these values in the hosting service's secret store
+before starting any shared instance.
+
+* QUANT_SECRET_KEY is a persistent random key. Generate one privately with
+  `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+* QUANT_OPERATOR_HASH is a Werkzeug password hash. Generate it with
+  `python -c "from getpass import getpass; from werkzeug.security import generate_password_hash; print(generate_password_hash(getpass()))"`.
+  Sign in as `operator` with the original password.
+
+Shared mode requires HTTPS at the application boundary. Use a trusted
+TLS endpoint and configure the WSGI server to recognise secure requests
+only from that endpoint. Test with staging credentials before rollout.
+The single operator can submit all forms. This does not implement separate
+viewer roles. Apply request limits at the gateway. Never store credentials
+in the repository. Requests are capped at 1 MiB. Each text upload accepts
+up to 5,000 distinct symbols. Refresh forms after a local server restart.
+
+### Why did a stock enter the top ten?
+
+Suppose K rises from 11 to 10. A higher ranked stock disappears and a
+new one arrives below K. Both lists still contain 12 names. K has gained
+one place overall but zero against the 11 stocks scored on both dates.
+Open K to see that distinction. The data alone cannot establish why
+coverage changed.
+
+The comparison filters both full ordered lists to their intersection
+before computing movement among peers. Subtract that movement from the
+observed change to get the effect of coverage. The two terms always add
+to the displayed movement, including when they cancel. The calculation
+requires no extra query. Changes in model score are in percentage points
+and require a single matching model version. This describes relative
+order, not predictive accuracy.
+
+Reproduce the example and the independent permutation checks offline
+with `python -m pytest -q tests/test_signals.py -k RankAttribution`.
+
+A daily list alone doesn't show which stocks just entered it. Signal
+intelligence compares two stored top tens. Select Entered or Exited and
+open any ticker to inspect its exact ranks. Seven stocks retained from
+a previous ten means three exits and 70% retention. Change from rank 8
+to rank 1 is +7. These are ranking changes, not returns or trade orders.
+
+* Only completed ml_ranking runs with stored rows through today's New York
+  date count. For repeated dates the latest start time wins, then descending
+  run ID. Unstored or overwritten runs cannot be reconstructed.
+* Finite scores from 0 to 1 sort highest first. Ties use ascending ticker.
+  Filtering happens before the top ten is selected. Short lists use their
+  actual prior length for retention. Without two usable lists there is no
+  retention figure.
+* Frequency is appearances in the top ten divided by observed ranks over
+  up to five stored dates. Missing ranks stay blank. A stock missing from
+  one list can still change membership. Missing dates, changes in coverage
+  or model versions limit interpretation. Gaps over four calendar days
+  trigger a warning. This is a heuristic, not an exchange calendar.
+* The dashboard plots up to 365 recent NAV records. The allocation chart
+  requires nonnegative balances reconciling to NAV within one cent.
+  Returns rebases the stored cumulative percentage series on the actual
+  displayed start date. A move from +10% to +21% gives a +10% period
+  return. Accuracy depends on the upstream cumulative series.
+
+Run `python -m pytest -q` after installing pytest. Set QUANT_TEST_DSN to
+a disposable PostgreSQL database to enable the SQL cases in
+[tests/test_signals.py](tests/test_signals.py) and [tests/test_gui.py](tests/test_gui.py).
+Those tests use temporary tables. Without a DSN the SQL cases skip. The feature only reads
+stored data. To roll it back, restore the prior application revision.
 
 > ⚠️ Personal quant research and engineering project. Nothing here is
 > financial or investment advice. See DESIGN.md §8.6 for the required

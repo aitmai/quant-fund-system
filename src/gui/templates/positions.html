@@ -84,12 +84,12 @@
 <div class="section card">
   <h2>Trade ledger</h2>
   <form method="get" style="display:flex;gap:8px;margin-bottom:12px;">
-    <select name="sleeve" onchange="this.form.submit()">
+    <select name="sleeve" data-submit-on-change>
       <option value="">All sleeves</option>
       <option value="long" {% if selected_sleeve == "long" %}selected{% endif %}>Long</option>
       <option value="hedge" {% if selected_sleeve == "hedge" %}selected{% endif %}>Hedge</option>
     </select>
-    <select name="side" onchange="this.form.submit()">
+    <select name="side" data-submit-on-change>
       <option value="">All sides</option>
       <option value="buy" {% if selected_side == "buy" %}selected{% endif %}>Buy</option>
       <option value="sell" {% if selected_side == "sell" %}selected{% endif %}>Sell</option>

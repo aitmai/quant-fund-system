@@ -79,7 +79,8 @@ def _make_client():
     from src.gui import create_app
     app = create_app()
     app.config["TESTING"] = True
-    return app.test_client(), patchers
+    client = app.test_client()
+    return client, patchers
 
 
 def _stop_patchers(patchers):
@@ -148,8 +149,8 @@ class TestGuiWriteActions(unittest.TestCase):
         def _record_add(*a, **kw):
             self.add_calls.append((a, kw))
 
-        import src.scoring.run_factor_scoring as rfs
         import src.job_run as jr
+        import src.scoring.run_factor_scoring as rfs
 
         extra_patches = [
             patch.object(q, "add_manual_ticker", _record_add),
@@ -167,22 +168,45 @@ class TestGuiWriteActions(unittest.TestCase):
     def tearDown(self):
         _stop_patchers(self.patchers)
 
+    def post_form(self, path, data=None, **kwargs):
+        from bs4 import BeautifulSoup
+
+        page = self.client.get("/" + path.split("/")[1])
+        form = BeautifulSoup(page.data, "html.parser").find("form", action=path)
+        token = form.find("input", attrs={"name": "csrf_token"})["value"]
+        return self.client.post(path, data={**(data or {}), "csrf_token": token}, **kwargs)
+
     def test_add_manual_ticker(self):
-        resp = self.client.post("/universe/add", data={"ticker": "TSLA", "sector": "Consumer"}, follow_redirects=True)
+        resp = self.post_form("/universe/add", data={"ticker": "TSLA", "sector": "Consumer"}, follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(len(self.add_calls), 1)
 
     def test_add_manual_ticker_blank_rejected_without_db_call(self):
-        resp = self.client.post("/universe/add", data={"ticker": "  "}, follow_redirects=True)
+        resp = self.post_form("/universe/add", data={"ticker": "  "}, follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(len(self.add_calls), 0)
 
     def test_run_factor_scoring_now(self):
-        resp = self.client.post("/pipeline/run-factor-scoring", follow_redirects=True)
+        resp = self.post_form("/pipeline/run-factor-scoring", follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
 
+    def test_reversed_dates_are_rejected_before_queueing(self):
+        with patch("src.gui.queries.queue_backtest_run") as queue:
+            response = self.post_form("/backtest/queue", data={
+                "start_date": "2026-01-02", "end_date": "2026-01-01"
+            }, follow_redirects=True)
+            queue.assert_not_called()
+            self.assertIn(b"End date cannot be before", response.data)
+
+    def test_missing_ticker_never_reports_success(self):
+        for action in ("prioritize", "force-refresh"):
+            response = self.post_form(f"/universe/{action}", data={
+                "ticker": "MISSING", "data_type": "price"
+            }, follow_redirects=True)
+            self.assertIn(b"No change saved", response.data)
+
     def test_queue_backtest_valid_dates(self):
-        resp = self.client.post(
+        resp = self.post_form(
             "/backtest/queue",
             data={"run_name": "test", "start_date": "2020-01-01", "end_date": "2022-12-31"},
             follow_redirects=True,
@@ -191,13 +215,46 @@ class TestGuiWriteActions(unittest.TestCase):
         self.assertIn(b"Queued bt-testid1234", resp.data)
 
     def test_queue_backtest_invalid_date_shows_error_not_500(self):
-        resp = self.client.post(
+        resp = self.post_form(
             "/backtest/queue",
             data={"start_date": "not-a-date", "end_date": "2022-12-31"},
             follow_redirects=True,
         )
         self.assertEqual(resp.status_code, 200)
         self.assertIn(b"valid start and end dates", resp.data)
+
+
+@unittest.skipUnless(os.getenv("QUANT_TEST_DSN"), "requires disposable PostgreSQL")
+class TestFeedQueue(unittest.TestCase):
+    def test_prioritize_new_symbol_and_refresh_failed_feed(self):
+        import psycopg2
+
+        from src.gui.queries import force_refresh_ticker, prioritize_ticker
+
+        conn = psycopg2.connect(os.environ["QUANT_TEST_DSN"])
+        self.addCleanup(conn.close)
+        with conn.cursor() as cur:
+            cur.execute("""
+                SET search_path TO pg_temp;
+                CREATE TEMP TABLE universe (ticker text, is_active boolean);
+                INSERT INTO universe VALUES ('ABC', true), ('OLD', false);
+                CREATE TEMP TABLE ingestion_state (
+                    ticker text, data_type text, priority_rank int,
+                    fetch_status text DEFAULT 'pending', retry_count int DEFAULT 0,
+                    PRIMARY KEY (ticker, data_type)
+                );
+            """)
+            self.assertFalse(prioritize_ticker(conn, "OLD", "price"))
+            self.assertTrue(prioritize_ticker(conn, "abc", "price"))
+            cur.execute("SELECT priority_rank FROM ingestion_state")
+            self.assertEqual(cur.fetchall(), [(0,)])
+            cur.execute("UPDATE ingestion_state SET fetch_status='failed', retry_count=2")
+            self.assertTrue(prioritize_ticker(conn, "ABC", "price"))
+            cur.execute("SELECT fetch_status, retry_count FROM ingestion_state")
+            self.assertEqual(cur.fetchall(), [("failed", 2)])
+            self.assertTrue(force_refresh_ticker(conn, "ABC", "price"))
+            cur.execute("SELECT fetch_status, retry_count FROM ingestion_state")
+            self.assertEqual(cur.fetchall(), [("pending", 0)])
 
 
 class TestGuiDatabaseUnavailable(unittest.TestCase):

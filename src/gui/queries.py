@@ -14,7 +14,7 @@ everything else — they just currently return empty results. That's the
 honest state of the system today, not a placeholder.
 """
 
-from datetime import date, timedelta
+from datetime import date
 
 # Pipeline stages, in Stage order, mapped to the exact job_runs.stage
 # value each cron script writes (confirmed against scripts/run_*.py —
@@ -58,6 +58,18 @@ def get_latest_portfolio_snapshot(conn):
             "SELECT * FROM portfolio_snapshots ORDER BY snapshot_date DESC LIMIT 1"
         )
         return cur.fetchone()
+
+
+def get_nav_history(conn):
+    """Bound the dashboard payload and preserve actual snapshot dates."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT snapshot_date, total_nav FROM portfolio_snapshots
+            ORDER BY snapshot_date DESC LIMIT 365
+        """)
+        return [[r["snapshot_date"].isoformat(),
+                 float(r["total_nav"]) if r["total_nav"] is not None else None]
+                for r in reversed(cur.fetchall())]
 
 
 def get_pipeline_stage_status(conn):
@@ -133,33 +145,35 @@ def get_latest_portfolio_risk_snapshot(conn):
 # ---------------------------------------------------------------- 11.2 Returns
 
 def get_trailing_returns(conn):
-    """Portfolio vs S&P 500 return over each trailing horizon. A horizon
-    beyond the fund's actual track record renders 'Insufficient history'
-    rather than a fabricated number (DESIGN.md §11.2) — determined here by
-    checking whether a snapshot actually exists on/before that horizon's
-    start date, not just by whether the query returns a row."""
+    """Rebase the cumulative return series on each period's actual starting mark."""
     with conn.cursor() as cur:
-        cur.execute("SELECT MIN(snapshot_date) AS earliest FROM portfolio_snapshots")
-        earliest_row = cur.fetchone()
-        earliest = earliest_row["earliest"] if earliest_row else None
-
-        cur.execute(
-            "SELECT * FROM portfolio_snapshots ORDER BY snapshot_date DESC LIMIT 1"
-        )
-        latest = cur.fetchone()
+        cur.execute("""
+            WITH latest AS (
+                SELECT snapshot_date, cumulative_return_pct
+                FROM portfolio_snapshots ORDER BY snapshot_date DESC LIMIT 1
+            )
+            SELECT days, start.snapshot_date AS start_date, latest.snapshot_date AS end_date,
+                   start.cumulative_return_pct AS initial, latest.cumulative_return_pct AS final
+            FROM latest CROSS JOIN unnest(%s::int[]) AS horizons(days)
+            LEFT JOIN LATERAL (
+                SELECT snapshot_date, cumulative_return_pct FROM portfolio_snapshots
+                WHERE snapshot_date <= latest.snapshot_date - days
+                ORDER BY snapshot_date DESC LIMIT 1
+            ) AS start ON true
+        """, ([days for _, days in TRAILING_HORIZONS],))
+        marks = {r["days"]: r for r in cur.fetchall()}
 
     results = []
-    today = date.today()
     for label, days in TRAILING_HORIZONS:
-        horizon_start = today - timedelta(days=days)
-        has_history = earliest is not None and earliest <= horizon_start
+        mark = marks.get(days, {})
+        initial, final = mark.get("initial"), mark.get("final")
+        available = initial is not None and initial > -100 and final is not None
         results.append({
             "label": label,
-            "has_history": has_history,
-            "portfolio_return_pct": latest["cumulative_return_pct"] if (has_history and latest) else None,
-            # Benchmark comparison needs its own S&P 500 series, not yet
-            # ingested anywhere in this schema — left None deliberately
-            # rather than silently omitted, so the template can say so.
+            "start_date": mark.get("start_date"),
+            "end_date": mark.get("end_date"),
+            "has_history": available,
+            "portfolio_return_pct": 100 * (final - initial) / (100 + initial) if available else None,
             "benchmark_return_pct": None,
         })
     return results
@@ -246,38 +260,31 @@ def add_manual_ticker(conn, ticker, company_name, sector):
     conn.commit()
 
 
-def prioritize_ticker(conn, ticker, data_type):
-    """Bumps a ticker to the front of the next ingestion cron run. This is
-    a cheap, instant metadata write only — it does NOT trigger a fetch
-    itself. The actual fetch still happens on the next scheduled cron run,
-    same as every other ticker; this just changes its place in line."""
-    ticker = ticker.strip().upper()
-    with conn.cursor() as cur:
+def _queue_feed(conn, ticker, data_type, *, refresh):
+    """Prioritize even a new symbol whose first ingestion has not run."""
+    if data_type not in ("price", "fundamentals"):
+        return False
+    with conn, conn.cursor() as cur:
         cur.execute(
             """
-            UPDATE ingestion_state SET priority_rank = 0
-            WHERE ticker = %s AND data_type = %s
+            INSERT INTO ingestion_state (ticker, data_type, priority_rank)
+            SELECT ticker, %s, 0 FROM universe WHERE ticker=%s AND is_active
+            ON CONFLICT (ticker, data_type) DO UPDATE SET
+                priority_rank = 0,
+                fetch_status = CASE WHEN %s THEN 'pending' ELSE ingestion_state.fetch_status END,
+                retry_count = CASE WHEN %s THEN 0 ELSE ingestion_state.retry_count END
             """,
-            (ticker, data_type),
+            (data_type, ticker.strip().upper(), refresh, refresh),
         )
-    conn.commit()
+        return cur.rowcount == 1
+
+
+def prioritize_ticker(conn, ticker, data_type):
+    return _queue_feed(conn, ticker, data_type, refresh=False)
 
 
 def force_refresh_ticker(conn, ticker, data_type):
-    """Resets a ticker back to 'pending' so the next cron run re-fetches
-    it, same mechanism used to reset stale post-bugfix data during Phase 1
-    (see conversation history: the ingestion_state.fetch_status reset used
-    to force re-fetching fundamentals after the exact-date-match fix)."""
-    ticker = ticker.strip().upper()
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE ingestion_state SET fetch_status = 'pending', retry_count = 0, priority_rank = 0
-            WHERE ticker = %s AND data_type = %s
-            """,
-            (ticker, data_type),
-        )
-    conn.commit()
+    return _queue_feed(conn, ticker, data_type, refresh=True)
 
 
 # ---------------------------------------------------------------- 11.4 Pipeline Runner

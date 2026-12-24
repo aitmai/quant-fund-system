@@ -8,10 +8,12 @@ repo root. Locally: `python app.py` (repo root entrypoint) after
 
 from flask import Flask
 
+from .protection import configure_protection
+
 
 def create_app():
     app = Flask(__name__)
-    app.config["SECRET_KEY"] = "quant-fund-gui-dev-key"  # fine for an internal, single-user tool
+    configure_protection(app)
 
     from src.gui.routes import gui_bp
     app.register_blueprint(gui_bp)

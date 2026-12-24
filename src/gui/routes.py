@@ -23,14 +23,19 @@ the template rather than silently doing nothing — see each template's
 `{% if not ... %}` disabled-state blocks.
 """
 
+import re
 from datetime import date, datetime
 
+import psycopg2
 from flask import Blueprint, flash, g, redirect, render_template, request, url_for
 
-from src.gui import queries
-from src.universe.construct_universe import parse_bare_ticker_list, upload_manual_tickers
+from src.gui import queries, signals
 from src.gui.db import DatabaseUnavailable, get_db_connection
 from src.job_run import JobRun
+from src.universe.construct_universe import (
+    parse_bare_ticker_list,
+    upload_manual_tickers,
+)
 
 gui_bp = Blueprint("gui", __name__, template_folder="templates", static_folder="static")
 
@@ -75,6 +80,8 @@ def dashboard():
         nav_items=NAV_ITEMS,
         fund=queries.get_fund_metadata(conn),
         snapshot=queries.get_latest_portfolio_snapshot(conn),
+        nav_history=queries.get_nav_history(conn),
+        signals=signals.get_signals(conn),
         stages=queries.get_pipeline_stage_status(conn),
         picks=queries.get_todays_pick(conn),
         risk=queries.get_latest_portfolio_risk_snapshot(conn),
@@ -108,11 +115,14 @@ def universe():
     )
 
 
+TICKER = re.compile(r"[A-Z0-9^][A-Z0-9.^=/-]{0,31}")
+
+
 @gui_bp.route("/universe/add", methods=["POST"])
 def universe_add():
     conn = get_db()
-    ticker = request.form.get("ticker", "")
-    if not ticker.strip():
+    ticker = request.form.get("ticker", "").strip().upper()
+    if not TICKER.fullmatch(ticker):
         flash("Enter a ticker symbol.", "error")
         return redirect(url_for("gui.universe"))
     queries.add_manual_ticker(
@@ -138,12 +148,12 @@ def universe_bulk_upload():
     not squeezed into this request."""
     conn = get_db()
     uploaded_file = request.files.get("ticker_file")
-    if not uploaded_file or not uploaded_file.filename:
+    if not uploaded_file or not (uploaded_file.filename or "").lower().endswith(".txt"):
         flash("Choose a .txt file of tickers to upload.", "error")
         return redirect(url_for("gui.universe"))
 
     try:
-        text = uploaded_file.read().decode("utf-8")
+        text = uploaded_file.read().decode("utf-8-sig")
     except UnicodeDecodeError:
         flash("Could not read that file as text — make sure it's a plain .txt file.", "error")
         return redirect(url_for("gui.universe"))
@@ -151,6 +161,10 @@ def universe_bulk_upload():
     tickers = parse_bare_ticker_list(text)
     if not tickers:
         flash("No tickers found in that file.", "error")
+        return redirect(url_for("gui.universe"))
+
+    if len(tickers) > 5000 or any(not TICKER.fullmatch(t) for t in tickers):
+        flash("Use up to 5,000 valid ticker symbols in a plain text file.", "error")
         return redirect(url_for("gui.universe"))
 
     result = upload_manual_tickers(conn, [{"ticker": t} for t in tickers], run_type="manual", triggered_by="gui")
@@ -166,16 +180,20 @@ def universe_bulk_upload():
 @gui_bp.route("/universe/prioritize", methods=["POST"])
 def universe_prioritize():
     conn = get_db()
-    queries.prioritize_ticker(conn, request.form["ticker"], request.form["data_type"])
-    flash(f"{request.form['ticker'].upper()} moved to the front of the next {request.form['data_type']} run.", "success")
+    if queries.prioritize_ticker(conn, request.form["ticker"], request.form["data_type"]):
+        flash(f"{request.form['ticker'].upper()} moved to the front of the next {request.form['data_type']} run.", "success")
+    else:
+        flash("No change saved. Check the ticker is active and the feed is valid.", "error")
     return redirect(url_for("gui.universe"))
 
 
 @gui_bp.route("/universe/force-refresh", methods=["POST"])
 def universe_force_refresh():
     conn = get_db()
-    queries.force_refresh_ticker(conn, request.form["ticker"], request.form["data_type"])
-    flash(f"{request.form['ticker'].upper()} reset to pending — will re-fetch next cron run.", "success")
+    if queries.force_refresh_ticker(conn, request.form["ticker"], request.form["data_type"]):
+        flash(f"{request.form['ticker'].upper()} reset to pending — will re-fetch next cron run.", "success")
+    else:
+        flash("No change saved. Check the ticker is active and the feed is valid.", "error")
     return redirect(url_for("gui.universe"))
 
 
@@ -203,9 +221,13 @@ def pipeline_run_factor_scoring():
     try:
         with JobRun(conn, stage="factor_scoring", run_type="manual", triggered_by="gui") as job:
             summary = run_factor_scoring_module.run(conn, job=job)
-        flash(f"Factor scoring complete: {summary}", "success")
-    except Exception as exc:
-        flash(f"Factor scoring failed: {exc}", "error")
+        scored = summary.get("scored_at_least_one", 0)
+        if scored:
+            flash(f"At least one factor calculated for {scored} of {summary['total_active']} stocks.", "success")
+        else:
+            flash("No scores available. Check price history and fundamentals.", "error")
+    except (psycopg2.Error, ValueError, ArithmeticError, RuntimeError):
+        flash("Factor scoring failed. Review the latest run in the operator logs.", "error")
     return redirect(url_for("gui.pipeline"))
 
 
@@ -288,6 +310,10 @@ def backtest_queue():
         end = date.fromisoformat(request.form["end_date"])
     except (KeyError, ValueError):
         flash("Enter valid start and end dates.", "error")
+        return redirect(url_for("gui.backtest"))
+
+    if end < start:
+        flash("End date cannot be before the start date.", "error")
         return redirect(url_for("gui.backtest"))
 
     config_snapshot = {
