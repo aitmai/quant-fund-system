@@ -17,11 +17,13 @@ end to end.
 | `migrations/001_initial_schema.sql` | Every table from DESIGN.md §6, run once against Supabase |
 | `migrations/002_phase1_ingestion.sql` | Phase 1 additions: provider selection, per-ticker provider audit, daily usage ledger |
 | `migrations/003_sec_edgar_fundamentals.sql` | `universe.cik` column (for EDGAR lookups) + updated fundamentals budget config for the EDGAR provider swap |
+| `migrations/006_splits_and_dividends.sql` | Splits and cash dividends in `corporate_actions` |
 | `scripts/test_connection.py` | Phase 0 milestone script — proves DB connectivity |
 | `scripts/run_universe_sync.py` | Phase 1: index constituent diffing (S&P 500 / Russell 1000) → `universe` |
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
 | `scripts/run_ingestion_cron.py` | Phase 1: daily price + fundamentals backfill/maintenance |
 | `scripts/run_factor_scoring_cron.py` | Phase 2: weekly factor scoring → `factor_scores` |
+| `scripts/sync_corporate_actions.py` | Applies splits to held positions and stores dividends. Run daily, before recording trades and before `compute_portfolio_snapshot.py` |
 | `src/providers/` | Price providers (Tiingo, yfinance) behind a shared interface + automatic fallback; SEC EDGAR fundamentals client |
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
@@ -99,6 +101,26 @@ substituted as the stability component — a genuine proxy, not the same
 metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
+
+## Splits and dividends
+
+A split changes how many shares the fund holds and a dividend pays it
+cash, both without a trade. Run migration 006 once, then each trading day:
+
+```bash
+python scripts/sync_corporate_actions.py       # before recording trades
+python scripts/compute_portfolio_snapshot.py   # after recording trades
+```
+
+- Share counts and dividend cash are recomputed from `trades` and
+  `corporate_actions`, so a late or repeated run gives the same answer.
+- Yahoo reports spinoffs as splits with odd ratios (GE: 1.281). Those are
+  never applied. The sync exits 1 and names them on every run until
+  someone enters the new shares and fills in `resulting_ticker`.
+- Dividends are before tax and count from the ex-date.
+
+The SQL is tested against a real Postgres when `TEST_DATABASE_URL` is set,
+and those tests are skipped otherwise.
 
 ## Build sequence
 

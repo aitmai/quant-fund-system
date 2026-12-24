@@ -13,10 +13,10 @@ What it does:
      positions.current_price/market_value/unrealized_pnl in place.
   2. Computes cash_balance by replaying every trade's cash impact against
      fund_metadata.initial_capital (buys subtract dollar_amount +
-     commission, sells add dollar_amount - commission) — this is the
-     literal ledger, not a running/cached balance, so it's always
-     derivable from source-of-truth trades even if this script has never
-     run before.
+     commission, sells add dollar_amount - commission) and adding the
+     dividends earned so far — this is the literal ledger, not a
+     running/cached balance, so it's always derivable from source-of-truth
+     trades and corporate_actions even if this script has never run before.
   3. Sums long_sleeve_value + hedge_sleeve_value + cash_balance = NAV,
      computes daily_pnl/daily_return_pct against the prior snapshot (or
      against initial_capital if this is the first one), and cumulative
@@ -38,6 +38,11 @@ record_trade.py's addenda):
     that position's market_value falls back to its last-known
     current_price rather than blocking the whole snapshot — logged as a
     JobRun note so it's visible, not silent.
+  - Splits and dividends come from corporate_actions, which
+    sync_corporate_actions.py fills. Run that first; this script warns if
+    it hasn't completed since the snapshot date.
+  - A dividend counts as cash from its ex-date, when the price drops,
+    although it is paid a few weeks later. Amounts are before tax.
 
 Usage:
     python scripts/compute_portfolio_snapshot.py
@@ -55,16 +60,29 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
+from src.portfolio import ledger
+from src.portfolio.corporate_actions import marked_quantity
+
+
+def _warn_if_corporate_actions_are_stale(cur, snapshot_date, job):
+    cur.execute("SELECT MAX(start_time)::date FROM job_runs WHERE stage = 'corporate_actions' AND status = 'complete'")
+    last_sync = cur.fetchone()[0]
+    if last_sync is None or last_sync < snapshot_date:
+        message = (f"splits and dividends last fully synced: {last_sync or 'never'}, "
+                   f"so NAV may be wrong. Run scripts/sync_corporate_actions.py first.")
+        print(f"WARNING: {message}", file=sys.stderr)
+        job.note(message)
 
 
 def _mark_long_sleeve_to_market(cur, snapshot_date, job):
+    splits = ledger.fetch_splits(cur)
     cur.execute("SELECT ticker, quantity, avg_cost_basis, current_price FROM positions WHERE sleeve = 'long'")
     long_positions = cur.fetchall()
 
     for ticker, quantity, avg_cost_basis, stale_price in long_positions:
         cur.execute(
             """
-            SELECT close FROM price_history
+            SELECT close, date FROM price_history
             WHERE ticker = %s AND date <= %s
             ORDER BY date DESC LIMIT 1
             """,
@@ -72,7 +90,8 @@ def _mark_long_sleeve_to_market(cur, snapshot_date, job):
         )
         row = cur.fetchone()
         if row and row[0] is not None:
-            mark_price = float(row[0])
+            # Price per share held today: a close from before a split is per old share.
+            mark_price = float(row[0]) * marked_quantity(1, splits.get(ticker, []), row[1])
         else:
             mark_price = float(stale_price) if stale_price is not None else float(avg_cost_basis)
             job.note(f"no price_history for {ticker} on/before {snapshot_date}, used stale price {mark_price}")
@@ -133,9 +152,11 @@ def main():
         with JobRun(conn, stage="portfolio_snapshot", run_type="manual") as job:
             with conn:
                 with conn.cursor() as cur:
+                    _warn_if_corporate_actions_are_stale(cur, snapshot_date, job)
                     _mark_long_sleeve_to_market(cur, snapshot_date, job)
 
-                    cash_balance = _compute_cash_balance(cur, initial_capital)
+                    dividends = ledger.total_dividend_cash(cur, snapshot_date)
+                    cash_balance = _compute_cash_balance(cur, initial_capital) + dividends
 
                     cur.execute("SELECT COALESCE(SUM(market_value), 0) FROM positions WHERE sleeve = 'long'")
                     long_sleeve_value = float(cur.fetchone()[0])
@@ -176,7 +197,7 @@ def main():
                         (snapshot_date, total_nav, long_sleeve_value, hedge_sleeve_value,
                          cash_balance, daily_pnl, daily_return_pct, cumulative_return_pct),
                     )
-                    job.note(f"NAV={total_nav:.2f} cash={cash_balance:.2f} long={long_sleeve_value:.2f} hedge={hedge_sleeve_value:.2f}")
+                    job.note(f"NAV={total_nav:.2f} cash={cash_balance:.2f} (dividends={dividends:.2f}) long={long_sleeve_value:.2f} hedge={hedge_sleeve_value:.2f}")
 
             print(
                 f"Snapshot {snapshot_date}: NAV={total_nav:,.2f}  "
