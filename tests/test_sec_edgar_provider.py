@@ -3,7 +3,11 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 from src.providers.price_provider_base import PriceProviderError
-from src.providers.sec_edgar_provider import SECEdgarProvider, _pad_cik
+from src.providers.sec_edgar_provider import (
+    SECEdgarProvider,
+    _pad_cik,
+    extract_raw_fundamentals,
+)
 
 
 def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=None,
@@ -626,6 +630,181 @@ class TestSECEdgarProvider(unittest.TestCase):
 
         printed = " ".join(str(c) for c in mock_print.call_args_list)
         self.assertNotIn("market cap never computed", printed)
+
+
+class TestExtractRawFundamentals(unittest.TestCase):
+    """Raw XBRL line items persisted to `fundamentals_raw` for the 30-feature
+    ML set — same tag chains / lookups as fetch_fundamentals."""
+
+    RAW_KEYS = {
+        "ticker", "report_date", "net_income", "equity", "liabilities", "cash",
+        "operating_income", "depreciation", "interest_expense", "income_tax",
+        "operating_cash_flow", "capex", "eps", "revenue", "shares",
+    }
+
+    def _with_duration(self, facts, tag, entries):
+        facts["facts"]["us-gaap"][tag] = {
+            "units": {"USD": [{"start": s, "end": e, "val": v} for s, e, v in entries]}
+        }
+        return facts
+
+    def _with_instant(self, facts, tag, entries, taxonomy="us-gaap"):
+        facts["facts"][taxonomy][tag] = {
+            "units": {"USD": [{"end": e, "val": v} for e, v in entries]}
+        }
+        return facts
+
+    def test_extract_raw_fundamentals_report_dates_from_net_income_and_15_keys(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-04-01", "2025-06-30", 500), ("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-03-31", 9000), ("2025-12-30", 10000)],  # 12-30 is 1 day before the anchor
+            liabilities=[("2025-12-31", 4000)],
+            cash=[("2025-12-31", 1000)],
+            op_income=[("2025-04-01", "2025-06-30", 550), ("2025-10-01", "2025-12-31", 650)],
+            depreciation=[("2025-10-01", "2025-12-31", 50)],
+            op_cash_flow=[("2025-10-01", "2025-12-31", 700)],
+            capex=[("2025-10-01", "2025-12-31", 100)],
+            eps=[("2025-10-01", "2025-12-31", 1.5)],
+            shares=[("2025-12-31", 1000)],
+        )
+        self._with_duration(facts, "Revenues", [
+            ("2025-04-01", "2025-06-30", 600), ("2025-10-01", "2025-12-31", 800),
+        ])
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        # report dates come from net income only — equity's 2025-03-31 is not emitted
+        self.assertEqual([r["report_date"] for r in rows], ["2025-06-30", "2025-12-31"])
+        for row in rows:
+            self.assertEqual(set(row.keys()), self.RAW_KEYS)
+            self.assertEqual(row["ticker"], "TEST")
+
+        first, second = rows
+        # 2025-06-30: nearest prior equity is 2025-03-31; latest balance-sheet
+        # facts (dated 2025-12-31) are in the future -> None; shares outside 45d
+        self.assertEqual(first["net_income"], 500)
+        self.assertEqual(first["equity"], 9000)
+        self.assertIsNone(first["liabilities"])
+        self.assertIsNone(first["shares"])
+        self.assertEqual(first["revenue"], 600)
+
+        # 2025-12-31: equity picks nearest prior date 2025-12-30
+        self.assertEqual(second["net_income"], 600)
+        self.assertEqual(second["equity"], 10000)
+        self.assertEqual(second["liabilities"], 4000)
+        self.assertEqual(second["cash"], 1000)
+        self.assertEqual(second["operating_income"], 650)
+        self.assertEqual(second["depreciation"], 50)
+        self.assertEqual(second["operating_cash_flow"], 700)
+        self.assertEqual(second["capex"], 100)
+        self.assertEqual(second["eps"], 1.5)
+        self.assertEqual(second["revenue"], 800)
+        self.assertEqual(second["shares"], 1000)
+
+    def test_extract_raw_fundamentals_uses_revenue_tag_chain_fallback(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+        )
+        self._with_duration(
+            facts, "RevenueFromContractWithCustomerExcludingAssessedTax",
+            [("2025-10-01", "2025-12-31", 1234)],
+        )
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        self.assertEqual(rows[0]["revenue"], 1234)
+
+    def test_extract_raw_fundamentals_prefers_revenues_tag_first(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+        )
+        self._with_duration(facts, "Revenues", [("2025-10-01", "2025-12-31", 999)])
+        self._with_duration(
+            facts, "RevenueFromContractWithCustomerExcludingAssessedTax",
+            [("2025-10-01", "2025-12-31", 1234)],
+        )
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        # Revenues is first in _REVENUE_TAGS -> wins over the fallback tag
+        self.assertEqual(rows[0]["revenue"], 999)
+
+    def test_extract_raw_fundamentals_liabilities_fallback_sums_current_and_noncurrent(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-04-01", "2025-06-30", 500), ("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+        )
+        self._with_instant(facts, "LiabilitiesCurrent", [("2025-06-30", 1500), ("2025-12-31", 2000)])
+        self._with_instant(facts, "LiabilitiesNoncurrent", [("2025-12-31", 3000)])
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        self.assertEqual(rows[0]["liabilities"], 1500)  # missing noncurrent side treated as 0
+        self.assertEqual(rows[1]["liabilities"], 5000)  # 2000 + 3000
+
+    def test_extract_raw_fundamentals_merges_dei_and_us_gaap_shares_by_date(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-04-01", "2025-06-30", 500), ("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+            shares=[("2025-12-31", 1000)],       # us-gaap
+            dei_shares=[("2025-06-30", 900)],    # dei
+        )
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        self.assertEqual(rows[0]["shares"], 900)   # from dei for 2025-06-30
+        self.assertEqual(rows[1]["shares"], 1000)  # from us-gaap for 2025-12-31
+
+    def test_extract_raw_fundamentals_us_gaap_shares_win_same_date(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+            shares=[("2025-12-31", 1000)],          # us-gaap should win
+            dei_shares=[("2025-12-31", 99999)],     # dei overridden
+        )
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        self.assertEqual(rows[0]["shares"], 1000)
+
+    def test_extract_raw_fundamentals_weighted_average_shares_last_resort(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+        )
+        self._with_duration(
+            facts, "WeightedAverageNumberOfDilutedSharesOutstanding",
+            [("2025-10-01", "2025-12-31", 777)],
+        )
+
+        rows = extract_raw_fundamentals("TEST", facts)
+
+        self.assertEqual(rows[0]["shares"], 777)
+
+    @patch.object(SECEdgarProvider, "_fetch_company_facts")
+    def test_fetch_fundamentals_raw_calls_company_facts_once_and_extracts(self, mock_fetch):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+            shares=[("2025-12-31", 1000)],
+        )
+        self._with_duration(
+            facts, "RevenueFromContractWithCustomerExcludingAssessedTax",
+            [("2025-10-01", "2025-12-31", 1234)],
+        )
+        mock_fetch.return_value = facts
+        provider = SECEdgarProvider(user_agent="test test@example.com")
+
+        rows = provider.fetch_fundamentals_raw("TEST", "0000320193")
+
+        mock_fetch.assert_called_once_with("0000320193")
+        self.assertEqual(rows, extract_raw_fundamentals("TEST", facts))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["net_income"], 600)
+        self.assertEqual(rows[0]["revenue"], 1234)
+        self.assertEqual(rows[0]["shares"], 1000)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,38 @@ def upsert_fundamentals_rows(conn, rows):
             )
 
 
+def upsert_fundamentals_raw_rows(conn, rows):
+    """Persists the raw XBRL line items (dicts from
+    sec_edgar_provider.extract_raw_fundamentals) alongside the derived
+    ratios — same (ticker, report_date) grain, same idempotent upsert."""
+    if not rows:
+        return
+    with conn:
+        with conn.cursor() as cur:
+            cur.executemany(
+                """
+                INSERT INTO fundamentals_raw (ticker, report_date, net_income, equity, liabilities, cash,
+                    operating_income, depreciation, interest_expense, income_tax, operating_cash_flow,
+                    capex, eps, revenue, shares)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (ticker, report_date) DO UPDATE SET
+                    net_income = EXCLUDED.net_income, equity = EXCLUDED.equity, liabilities = EXCLUDED.liabilities,
+                    cash = EXCLUDED.cash, operating_income = EXCLUDED.operating_income,
+                    depreciation = EXCLUDED.depreciation, interest_expense = EXCLUDED.interest_expense,
+                    income_tax = EXCLUDED.income_tax, operating_cash_flow = EXCLUDED.operating_cash_flow,
+                    capex = EXCLUDED.capex, eps = EXCLUDED.eps, revenue = EXCLUDED.revenue, shares = EXCLUDED.shares
+                """,
+                [
+                    (r["ticker"], r["report_date"], r["net_income"], r["equity"],
+                     r["liabilities"], r["cash"], r["operating_income"],
+                     r["depreciation"], r["interest_expense"], r["income_tax"],
+                     r["operating_cash_flow"], r["capex"], r["eps"],
+                     r["revenue"], r["shares"])
+                    for r in rows
+                ],
+            )
+
+
 def mark_success(conn, ticker: str, as_of: date):
     with conn:
         with conn.cursor() as cur:
@@ -194,6 +226,8 @@ def run(conn, job=None) -> dict:
         try:
             rows = provider.fetch_fundamentals(ticker, cik, conn=conn)
             upsert_fundamentals_rows(conn, rows)
+            raw_rows = provider.fetch_fundamentals_raw(ticker, cik)
+            upsert_fundamentals_raw_rows(conn, raw_rows)
             mark_success(conn, ticker, today)
             budget.record_usage(conn, "fundamentals", calls=cfg["calls_per_ticker"])
             succeeded += 1
