@@ -87,11 +87,20 @@ class SkippedFold:
 
 
 @dataclass(frozen=True)
+class OOSPrediction:
+    month: date
+    ticker: Optional[str]
+    score: float
+    label: int
+
+
+@dataclass(frozen=True)
 class WalkForwardResult:
     folds: Tuple[FoldResult, ...]
     skipped_folds: Tuple[SkippedFold, ...]
     pooled_roc_auc: Optional[float]
     oos_rows: int
+    predictions: Tuple[OOSPrediction, ...] = ()
 
     def summary(self) -> Dict[str, Optional[float]]:
         """One dict the training script can print or store. Metric
@@ -149,9 +158,9 @@ def walk_forward_evaluate(
 ) -> WalkForwardResult:
     """Expanding-window, purged evaluation over monthly rows.
 
-    dataset is the frame build_monthly_dataset() returns: one row per
-    (ticker, month) with the feature columns and a 0/1 label. Months
-    without enough earlier history are simply not test months yet.
+    dataset has one row per (ticker, month) with the feature columns and
+    a 0/1 label. Months without enough earlier history are simply not
+    test months yet.
     Months that qualify but cannot be scored (for example a test month
     where every label is the same class) are reported in
     skipped_folds with the reason, never silently dropped or scored
@@ -172,6 +181,7 @@ def walk_forward_evaluate(
     skipped: List[SkippedFold] = []
     pooled_labels: List[int] = []
     pooled_scores: List[float] = []
+    predictions: List[OOSPrediction] = []
 
     for test_ordinal in sorted(df["_month_ordinal"].unique()):
         test_month = _month_start(test_ordinal)
@@ -189,15 +199,20 @@ def walk_forward_evaluate(
         if train[label_column].nunique() < 2:
             skipped.append(SkippedFold(test_month, "training window has only one label class"))
             continue
-        if test[label_column].nunique() < 2:
-            skipped.append(SkippedFold(test_month, "test month has only one label class"))
-            continue
-
         pipeline = pipeline_factory()
         pipeline.fit(train[list(feature_columns)], train[label_column])
         scores = _positive_class_scores(pipeline, test[list(feature_columns)])
         labels = test[label_column].tolist()
         tie_breakers = test["ticker"].astype(str).tolist() if "ticker" in test.columns else None
+        tickers = test["ticker"].astype(str).tolist() if "ticker" in test.columns else [None] * len(test)
+        predictions.extend(
+            OOSPrediction(test_month, ticker, score, int(label))
+            for ticker, score, label in zip(tickers, scores, labels)
+        )
+
+        if test[label_column].nunique() < 2:
+            skipped.append(SkippedFold(test_month, "test month has only one label class"))
+            continue
 
         precision = _precision_at_top(labels, scores, top_fraction, tie_breakers)
         base_rate = _mean(labels)
@@ -223,6 +238,7 @@ def walk_forward_evaluate(
         skipped_folds=tuple(skipped),
         pooled_roc_auc=pooled_auc,
         oos_rows=len(pooled_labels),
+        predictions=tuple(predictions),
     )
 
 

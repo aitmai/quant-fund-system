@@ -63,6 +63,10 @@ class TestWalkForwardEvaluate(unittest.TestCase):
         summary = result.summary()
         self.assertEqual(summary["folds"], 4)
         self.assertEqual(summary["oos_rows"], 80)
+        self.assertEqual(len(result.predictions), result.oos_rows)
+        self.assertEqual(result.predictions[0].month, date(2025, 5, 1))
+        self.assertEqual(result.predictions[0].ticker, "T00")
+        self.assertGreater(result.predictions[0].score, result.predictions[2].score)
         self.assertGreater(summary["mean_roc_auc"], 0.9)
         self.assertGreater(summary["pooled_roc_auc"], 0.9)
         # Base rate is 2/20 by construction. A working ranking should
@@ -92,6 +96,7 @@ class TestWalkForwardEvaluate(unittest.TestCase):
         self.assertEqual(result.skipped_folds[0].test_month, last_month)
         self.assertIn("one label class", result.skipped_folds[0].reason)
         self.assertEqual(len(result.folds), 3)
+        self.assertEqual(len(result.predictions), 80)
 
     def test_not_enough_history_returns_no_folds_not_a_fake_zero(self):
         result = walk_forward_evaluate(
