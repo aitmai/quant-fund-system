@@ -3,7 +3,12 @@ from datetime import date
 from unittest.mock import MagicMock, patch
 
 from src.providers import provider_factory
-from src.providers.price_provider_base import AllProvidersUnavailableError, PriceBar, PriceProviderError
+from src.providers.price_provider_base import (
+    AllProvidersUnavailableError,
+    PriceBar,
+    PriceProviderError,
+    SymbolNotFoundError,
+)
 
 
 def _fake_conn(active_provider="yfinance"):
@@ -69,7 +74,7 @@ class TestProviderFallback(unittest.TestCase):
         mock_yf_instance.fetch_history.side_effect = PriceProviderError("no data", retryable=False)
 
         mock_tiingo_instance = MagicMock()
-        mock_tiingo_instance.fetch_history.side_effect = PriceProviderError("404", retryable=False)
+        mock_tiingo_instance.fetch_history.side_effect = SymbolNotFoundError("404")
 
         with patch.dict(
             provider_factory.PROVIDER_CLASSES,
@@ -127,11 +132,11 @@ class TestProviderFallback(unittest.TestCase):
 
             mock_tiingo_instance.fetch_history.assert_not_called()
 
-    def test_non_rate_limit_error_does_not_trip_circuit_breaker(self):
+    def test_single_symbol_404_does_not_trip_circuit_breaker(self):
         conn = _fake_conn(active_provider="tiingo")
         mock_tiingo_instance = MagicMock()
-        mock_tiingo_instance.fetch_history.side_effect = PriceProviderError(
-            "Tiingo has no data for BADTICKER (404)", retryable=False
+        mock_tiingo_instance.fetch_history.side_effect = SymbolNotFoundError(
+            "Tiingo has no data for BADTICKER (404)"
         )
         mock_yf_instance = MagicMock()
         mock_yf_instance.fetch_history.return_value = [
@@ -148,6 +153,62 @@ class TestProviderFallback(unittest.TestCase):
             provider_factory.fetch_with_fallback(conn, "BADTICKER", date(2026, 1, 1))
 
         self.assertNotIn("tiingo", provider_factory._rate_limited_providers)
+
+    def _fetch_with_tiingo_statuses(self, statuses):
+        """Fetches one ticker per mocked Tiingo HTTP status, with yfinance succeeding as the fallback."""
+        conn = _fake_conn(active_provider="tiingo")
+        mock_yf_instance = MagicMock()
+        mock_yf_instance.fetch_history.return_value = [
+            PriceBar("X", date(2026, 1, 2), 1, 2, 0.5, 1.5, 1.5, 1000)
+        ]
+        responses = [MagicMock(status_code=status, text="error") for status in statuses]
+        for response in responses:
+            response.json.return_value = [{"date": "2026-01-02T00:00:00.000Z", "close": 9.5}]
+
+        with patch.dict("os.environ", {"TIINGO_API_KEY": "unit-test-placeholder"}), patch.dict(
+            provider_factory.PROVIDER_CLASSES,
+            {"yfinance": MagicMock(return_value=mock_yf_instance)},
+        ), patch("src.providers.tiingo_provider.requests.get", side_effect=responses):
+            return [
+                provider_factory.fetch_with_fallback(conn, f"TICK{i}", date(2026, 1, 1))
+                for i in range(len(statuses))
+            ]
+
+    def test_tiingo_serves_valid_symbol_after_consecutive_404s(self):
+        threshold = provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD
+        results = self._fetch_with_tiingo_statuses([404] * threshold + [200])
+        _, provider_used = results[-1]
+        self.assertEqual(provider_used, "tiingo")
+
+    def test_valid_symbol_after_consecutive_404s_returns_tiingo_data(self):
+        threshold = provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD
+        results = self._fetch_with_tiingo_statuses([404] * threshold + [200])
+        bars, _ = results[-1]
+        self.assertEqual([(bar.ticker, bar.close) for bar in bars], [(f"TICK{threshold}", 9.5)])
+
+    def test_symbols_missing_from_tiingo_use_the_fallback(self):
+        threshold = provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD
+        results = self._fetch_with_tiingo_statuses([404] * threshold)
+        self.assertEqual([provider_used for _, provider_used in results], ["yfinance"] * threshold)
+
+    def test_symbol_404_resets_ambiguous_failure_streak(self):
+        failures_below_threshold = provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD - 1
+        self._fetch_with_tiingo_statuses(
+            [500] * failures_below_threshold + [404] + [500] * failures_below_threshold
+        )
+        self.assertNotIn("tiingo", provider_factory._rate_limited_providers)
+
+    def test_full_ambiguous_failure_streak_after_symbol_404_trips_circuit_breaker(self):
+        threshold = provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD
+        self._fetch_with_tiingo_statuses([500] * (threshold - 1) + [404] + [500] * threshold)
+        self.assertIn("tiingo", provider_factory._rate_limited_providers)
+
+    def test_provider_wide_non_retryable_errors_trip_circuit_breaker(self):
+        for status in (401, 403):
+            with self.subTest(status=status):
+                provider_factory.reset_circuit_breaker()
+                self._fetch_with_tiingo_statuses([status] * provider_factory.PROVIDER_FAILURE_CIRCUIT_THRESHOLD)
+                self.assertIn("tiingo", provider_factory._rate_limited_providers)
 
     def test_reset_circuit_breaker_clears_state(self):
         provider_factory._rate_limited_providers.add("tiingo")
@@ -167,8 +228,8 @@ class TestProviderFallback(unittest.TestCase):
             retryable=True,
         )
         mock_tiingo_instance = MagicMock()
-        mock_tiingo_instance.fetch_history.side_effect = PriceProviderError(
-            "Tiingo has no data (404)", retryable=False
+        mock_tiingo_instance.fetch_history.side_effect = SymbolNotFoundError(
+            "Tiingo has no data (404)"
         )
 
         with patch.dict(

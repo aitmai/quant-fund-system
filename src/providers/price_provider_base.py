@@ -28,17 +28,20 @@ class PriceProviderError(Exception):
     """Raised when a provider fails to fetch data.
 
     `retryable=True` means the failure looks transient (rate limit,
-    timeout, 5xx) and worth falling back to the other provider or
-    retrying later. `retryable=False` means the failure looks permanent
-    for this ticker (404 / delisted / bad symbol) and retrying with a
-    different provider is unlikely to help, though we still try once —
-    it's cheap and occasionally one provider covers a ticker the other
-    doesn't.
+    timeout, 5xx). `retryable=False` means retrying the same request is
+    unlikely to help. Price fetches try the other provider either way.
     """
 
     def __init__(self, message: str, retryable: bool = True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class SymbolNotFoundError(PriceProviderError):
+    """Raised when a provider explicitly reports that it doesn't have this symbol."""
+
+    def __init__(self, message: str):
+        super().__init__(message, retryable=False)
 
 
 class AllProvidersUnavailableError(PriceProviderError):

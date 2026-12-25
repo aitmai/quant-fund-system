@@ -26,7 +26,13 @@ import sys
 from datetime import date
 from typing import List, Optional, Tuple
 
-from .price_provider_base import AllProvidersUnavailableError, PriceBar, PriceProvider, PriceProviderError
+from .price_provider_base import (
+    AllProvidersUnavailableError,
+    PriceBar,
+    PriceProvider,
+    PriceProviderError,
+    SymbolNotFoundError,
+)
 from .tiingo_provider import TiingoProvider
 from .yfinance_provider import YFinanceProvider
 
@@ -133,7 +139,11 @@ def fetch_with_fallback(
             return bars, name
         except PriceProviderError as exc:
             last_error = exc
-            _consecutive_failures[name] = _consecutive_failures.get(name, 0) + 1
+            if isinstance(exc, SymbolNotFoundError):
+                # A not-found reply means the provider is up; a 401/403 affects every symbol, so it still counts.
+                _consecutive_failures[name] = 0
+            else:
+                _consecutive_failures[name] = _consecutive_failures.get(name, 0) + 1
 
             if _looks_like_rate_limit(exc):
                 _rate_limited_providers.add(name)

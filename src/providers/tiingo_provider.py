@@ -14,7 +14,7 @@ from typing import List, Optional
 
 import requests
 
-from .price_provider_base import PriceBar, PriceProvider, PriceProviderError
+from .price_provider_base import PriceBar, PriceProvider, PriceProviderError, SymbolNotFoundError
 
 TIINGO_BASE_URL = "https://api.tiingo.com/tiingo/daily"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -49,7 +49,7 @@ class TiingoProvider(PriceProvider):
             raise PriceProviderError(f"Tiingo request failed for {ticker}: {exc}", retryable=True)
 
         if resp.status_code == 404:
-            raise PriceProviderError(f"Tiingo has no data for {ticker} (404)", retryable=False)
+            raise SymbolNotFoundError(f"Tiingo has no data for {ticker} (404)")
         if resp.status_code == 429:
             raise PriceProviderError(f"Tiingo rate limit hit fetching {ticker}", retryable=True)
         if resp.status_code >= 500:
