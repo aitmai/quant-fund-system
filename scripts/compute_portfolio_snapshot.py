@@ -16,12 +16,17 @@ What it does:
      commission, sells add dollar_amount - commission) — this is the
      literal ledger, not a running/cached balance, so it's always
      derivable from source-of-truth trades even if this script has never
-     run before.
+     run before. Only trades up to the snapshot date count.
   3. Sums long_sleeve_value + hedge_sleeve_value + cash_balance = NAV,
      computes daily_pnl/daily_return_pct against the prior snapshot (or
      against initial_capital if this is the first one), and cumulative
      return since fund_start_date.
   4. Upserts the result into portfolio_snapshots for the given date.
+
+Past dates (--date): if a later trade or snapshot already exists,
+`positions` no longer describes that day. Holdings are then rebuilt from
+`trades` (src/portfolio_ledger.py), `positions` is left untouched, and the
+next snapshot's daily P&L is re-derived from the corrected NAV.
 
 KNOWN v1 LIMITATIONS (same explicit-open-item pattern as Phase 9's and
 record_trade.py's addenda):
@@ -38,6 +43,8 @@ record_trade.py's addenda):
     that position's market_value falls back to its last-known
     current_price rather than blocking the whole snapshot — logged as a
     JobRun note so it's visible, not silent.
+  - Splits aren't in `trades`, so a past date is valued on the share
+    counts as traded.
 
 Usage:
     python scripts/compute_portfolio_snapshot.py
@@ -55,6 +62,8 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
+from src.portfolio_ledger import cash_balance as cash_balance_as_of
+from src.portfolio_ledger import is_historical, refresh_next_daily_return, sleeve_values
 
 
 def _mark_long_sleeve_to_market(cur, snapshot_date, job):
@@ -89,19 +98,10 @@ def _mark_long_sleeve_to_market(cur, snapshot_date, job):
         )
 
 
-def _compute_cash_balance(cur, initial_capital):
-    cur.execute(
-        """
-        SELECT COALESCE(SUM(
-            CASE WHEN side = 'buy' THEN -(dollar_amount + commission_fees)
-                 ELSE (dollar_amount - commission_fees)
-            END
-        ), 0)
-        FROM trades
-        """
-    )
-    net_cash_flow = cur.fetchone()[0]
-    return float(initial_capital) + float(net_cash_flow)
+def _current_sleeve_values(cur):
+    cur.execute("SELECT sleeve, SUM(market_value) FROM positions GROUP BY sleeve")
+    values = {sleeve: float(value or 0) for sleeve, value in cur.fetchall()}
+    return {"long": values.get("long", 0.0), "hedge": values.get("hedge", 0.0)}
 
 
 def main():
@@ -109,6 +109,8 @@ def main():
     parser.add_argument("--date", help="Snapshot date, YYYY-MM-DD, defaults to today")
     args = parser.parse_args()
     snapshot_date = date.fromisoformat(args.date) if args.date else date.today()
+    if snapshot_date > date.today():
+        parser.error(f"--date {snapshot_date} is in the future")
 
     conn = get_connection()
     try:
@@ -133,15 +135,15 @@ def main():
         with JobRun(conn, stage="portfolio_snapshot", run_type="manual") as job:
             with conn:
                 with conn.cursor() as cur:
-                    _mark_long_sleeve_to_market(cur, snapshot_date, job)
-
-                    cash_balance = _compute_cash_balance(cur, initial_capital)
-
-                    cur.execute("SELECT COALESCE(SUM(market_value), 0) FROM positions WHERE sleeve = 'long'")
-                    long_sleeve_value = float(cur.fetchone()[0])
-
-                    cur.execute("SELECT COALESCE(SUM(market_value), 0) FROM positions WHERE sleeve = 'hedge'")
-                    hedge_sleeve_value = float(cur.fetchone()[0])
+                    historical = is_historical(cur, snapshot_date)
+                    if historical:
+                        values = sleeve_values(cur, snapshot_date, job)
+                        job.note(f"{snapshot_date} is a past date, holdings rebuilt from trades")
+                    else:
+                        _mark_long_sleeve_to_market(cur, snapshot_date, job)
+                        values = _current_sleeve_values(cur)
+                    long_sleeve_value, hedge_sleeve_value = values["long"], values["hedge"]
+                    cash_balance = cash_balance_as_of(cur, initial_capital, snapshot_date)
 
                     total_nav = cash_balance + long_sleeve_value + hedge_sleeve_value
 
@@ -176,6 +178,8 @@ def main():
                         (snapshot_date, total_nav, long_sleeve_value, hedge_sleeve_value,
                          cash_balance, daily_pnl, daily_return_pct, cumulative_return_pct),
                     )
+                    if historical:
+                        refresh_next_daily_return(cur, snapshot_date, total_nav)
                     job.note(f"NAV={total_nav:.2f} cash={cash_balance:.2f} long={long_sleeve_value:.2f} hedge={hedge_sleeve_value:.2f}")
 
             print(
