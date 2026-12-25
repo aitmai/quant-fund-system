@@ -121,6 +121,13 @@ class SECEdgarProvider:
                 retryable=False,
             )
 
+    def fetch_company_facts(self, cik: str) -> dict:
+        """Public entry point for the raw companyfacts JSON. Callers that
+        need both fetch_fundamentals() and fetch_fundamentals_raw() for the
+        same ticker fetch it once here and pass it to both via `facts=`,
+        instead of downloading the same multi-MB JSON twice."""
+        return self._fetch_company_facts(cik)
+
     def _fetch_company_facts(self, cik: str) -> dict:
         url = f"{EDGAR_BASE_URL}/CIK{_pad_cik(cik)}.json"
         try:
@@ -150,7 +157,7 @@ class SECEdgarProvider:
         except ValueError as exc:
             raise PriceProviderError(f"EDGAR returned non-JSON for CIK {cik}: {exc}", retryable=True)
 
-    def fetch_fundamentals(self, ticker: str, cik: str, conn=None) -> List[FundamentalsRow]:
+    def fetch_fundamentals(self, ticker: str, cik: str, conn=None, facts: Optional[dict] = None) -> List[FundamentalsRow]:
         """One call to EDGAR's companyfacts endpoint, then a lot of
         merging: XBRL facts arrive as one flat list PER CONCEPT (not per
         period like FMP's rows), so this pivots by period end-date first,
@@ -161,7 +168,8 @@ class SECEdgarProvider:
         FCF yield need shares × price from this system's own price_history).
         Pass None to skip those two fields entirely (e.g. in isolated tests).
         """
-        facts = self._fetch_company_facts(cik)
+        if facts is None:
+            facts = self._fetch_company_facts(cik)
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
         dei = facts.get("facts", {}).get("dei", {})
 
@@ -367,11 +375,14 @@ class SECEdgarProvider:
         _warn_if_fcf_yield_mostly_failed(ticker, fcf_yield_failure_reasons, len(results))
         return results
 
-    def fetch_fundamentals_raw(self, ticker: str, cik: str) -> List[dict]:
+    def fetch_fundamentals_raw(self, ticker: str, cik: str, facts: Optional[dict] = None) -> List[dict]:
         """Raw XBRL line items per report date — the same values
         fetch_fundamentals derives its ratios from, extracted and returned
-        separately so they can be persisted into `fundamentals_raw`."""
-        facts = self._fetch_company_facts(cik)
+        separately so they can be persisted into `fundamentals_raw`. Pass
+        `facts` (from fetch_company_facts) to reuse an already-downloaded
+        companyfacts payload instead of fetching it again."""
+        if facts is None:
+            facts = self._fetch_company_facts(cik)
         return extract_raw_fundamentals(ticker, facts)
 
 

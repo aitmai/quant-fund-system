@@ -145,13 +145,16 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
     base factors are the mean of each factor's weekly factor_scores
     z-scores within that month (months up to and including as_of_date's
     month); the 26 candidate features are computed from raw daily prices
-    and fundamentals_raw at each month's last trading day and
-    sector-z-scored within the month.
+    and fundamentals_raw at each month's last trading day (or the last
+    bar before it if the month has no bar yet) and sector-z-scored within
+    the month.
 
-    months_back, if given, limits to the trailing N months (a rolling
-    window) — pass None for all available history (used by inference,
-    which only needs the single most recent month; the training script
-    applies its own 36-month trim on top of whatever this returns).
+    months_back, if given, keeps score_date >= the first day of the month
+    N months before as_of_date's month — so months_back=1 returns the
+    current (possibly partial) month PLUS the previous month, and
+    months_back=36 returns 37 calendar months. Pass None for all
+    available history. Inference passes months_back=1 and then keeps
+    only the latest month; the training script passes 36.
 
     Returns columns: ticker, month (first-of-month date), then
     FEATURE_COLUMNS (momentum_z, quality_z, value_z, lowvol_z + the 26
@@ -186,12 +189,21 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
     start_date = (pd.Timestamp(min(months)) - pd.Timedelta(days=CANDIDATE_PRICE_LOOKBACK_DAYS)).date()
     prices = fetch_candidate_price_history(conn, start_date, as_of_date)
 
-    snapshot_dates = []
+    # For each base month, the candidate snapshot is the last price date at
+    # or before that month's end (prices are already capped at as_of_date).
+    # A month with no bar of its own yet — e.g. the current partial month on
+    # a day before the first bar lands — falls back to the most recent bar
+    # from an earlier month instead of silently producing all-NaN candidates.
+    month_to_snapshot = {}
     if not prices.empty:
-        dates = pd.Series(sorted(prices["date"].unique()))
-        per_month_max = dates.groupby(dates.dt.to_period("M")).max()
-        month_periods = pd.to_datetime(pd.Series(months)).dt.to_period("M")
-        snapshot_dates = sorted(per_month_max.reindex(month_periods).dropna().unique())
+        price_dates = pd.Series(sorted(prices["date"].unique()))
+        month_ends = pd.to_datetime(pd.Series(months)) + pd.offsets.MonthEnd(0)
+        idx = price_dates.searchsorted(month_ends, side="right") - 1
+        for m, i in zip(months, idx):
+            if i >= 0:
+                month_to_snapshot[m] = price_dates.iloc[i]
+
+    snapshot_dates = sorted(set(month_to_snapshot.values()))
 
     if snapshot_dates:
         pc = price_candidates(prices, snapshot_dates)
@@ -202,14 +214,32 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
         else:
             fc = fundamental_candidates(raw, snapshot_dates)
             panel = pc.merge(fc, on=["month", "ticker"], how="outer")
+
+        # Map each snapshot date back to the base month(s) it serves, and
+        # restrict the z-score cross-section to the (snapshot, ticker)
+        # pairs that actually exist in the base frame — otherwise tickers
+        # with prices/fundamentals but no factor_scores row for that month
+        # (e.g. delisted constituents kept in `universe`/`fundamentals_raw`,
+        # whose stale fundamentals merge_asof carries forward forever)
+        # would leak into the peer group and shift every z-score.
+        month_map = pd.DataFrame(
+            [(pd.Timestamp(snapshot), month) for month, snapshot in month_to_snapshot.items()],
+            columns=["month", "base_month"],
+        )
+        valid_pairs = month_map.merge(
+            base[["ticker", "month"]].rename(columns={"month": "base_month"}),
+            on="base_month",
+        )[["month", "ticker"]].drop_duplicates()
+        panel = panel.merge(valid_pairs, on=["month", "ticker"], how="inner")
+
         panel = add_size(panel)
         panel = zscore_candidates(panel, fetch_sector_map(conn))
 
-        # Snap each month-end snapshot date back to the base frame's
-        # first-of-month datetime.date key so the merge matches.
-        period_to_month = {pd.Timestamp(m).to_period("M"): m for m in months}
-        panel["month"] = pd.to_datetime(panel["month"]).dt.to_period("M").map(period_to_month)
-        panel = panel.dropna(subset=["month"])
+        # Snap each snapshot's z-scores onto every base month it serves
+        # (a month with no bar of its own reuses the prior month's
+        # snapshot, so one snapshot row can serve two base months).
+        panel = panel.merge(month_map, on="month", how="inner").drop(columns=["month"])
+        panel = panel.rename(columns={"base_month": "month"})
 
         base = base.merge(
             panel[["ticker", "month"] + [c + "_z" for c in ALL_CANDIDATES]],
@@ -281,3 +311,13 @@ def build_monthly_dataset(conn, as_of_date: date, months_back: Optional[int] = N
     labels = fetch_monthly_labels(conn, as_of_date, months_back)
     merged = features.merge(labels[["ticker", "month", "outperform_label"]], on=["ticker", "month"], how="inner")
     return merged
+
+
+def all_nan_feature_columns(df: pd.DataFrame) -> list:
+    """FEATURE_COLUMNS that are entirely NaN in df (a column missing from
+    df counts as all-NaN). Callers use this to refuse to train or score on
+    a frame where a feature has no data at all: sklearn's SimpleImputer
+    silently DROPS all-NaN columns at fit time, so a model fitted on such
+    data would have fewer coefficients than FEATURE_COLUMNS while still
+    recording all of FEATURE_COLUMNS as its feature_names."""
+    return [c for c in FEATURE_COLUMNS if c not in df.columns or df[c].isna().all()]

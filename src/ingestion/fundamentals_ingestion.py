@@ -224,9 +224,14 @@ def run(conn, job=None) -> dict:
             continue
 
         try:
-            rows = provider.fetch_fundamentals(ticker, cik, conn=conn)
+            # One companyfacts download per ticker, shared by the derived
+            # ratios and the raw line items (both parse the same JSON; a
+            # second GET would double EDGAR traffic while the budget ledger
+            # still recorded one call).
+            facts = provider.fetch_company_facts(cik)
+            rows = provider.fetch_fundamentals(ticker, cik, conn=conn, facts=facts)
             upsert_fundamentals_rows(conn, rows)
-            raw_rows = provider.fetch_fundamentals_raw(ticker, cik)
+            raw_rows = provider.fetch_fundamentals_raw(ticker, cik, facts=facts)
             upsert_fundamentals_raw_rows(conn, raw_rows)
             mark_success(conn, ticker, today)
             budget.record_usage(conn, "fundamentals", calls=cfg["calls_per_ticker"])

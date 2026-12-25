@@ -54,7 +54,7 @@ class TestFundamentalsIngestionEarlyStop(unittest.TestCase):
 
         mock_provider_instance = MagicMock()
 
-        def fetch_side_effect(ticker, cik, conn=None):
+        def fetch_side_effect(ticker, cik, conn=None, facts=None):
             if ticker == "GOOD":
                 return []
             raise PriceProviderError("EDGAR outage", retryable=True)
@@ -208,7 +208,13 @@ class TestUpsertFundamentalsRawRows(unittest.TestCase):
         summary = fundamentals_ingestion.run(conn)
 
         self.assertEqual(summary["succeeded"], 1)
-        provider.fetch_fundamentals_raw.assert_called_once_with("AAA", "0000320193")
+        provider.fetch_company_facts.assert_called_once_with("0000320193")
+        provider.fetch_fundamentals.assert_called_once_with(
+            "AAA", "0000320193", conn=conn, facts=provider.fetch_company_facts.return_value
+        )
+        provider.fetch_fundamentals_raw.assert_called_once_with(
+            "AAA", "0000320193", facts=provider.fetch_company_facts.return_value
+        )
         mock_upsert_rows.assert_called_once_with(conn, [])
         mock_upsert_raw.assert_called_once_with(conn, raw_rows)
 

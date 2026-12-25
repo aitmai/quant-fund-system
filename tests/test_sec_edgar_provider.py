@@ -806,6 +806,24 @@ class TestExtractRawFundamentals(unittest.TestCase):
         self.assertEqual(rows[0]["revenue"], 1234)
         self.assertEqual(rows[0]["shares"], 1000)
 
+    @patch.object(SECEdgarProvider, "_fetch_company_facts")
+    def test_passing_facts_skips_company_facts_fetch(self, mock_fetch):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 600)],
+            equity=[("2025-12-31", 10000)],
+            shares=[("2025-12-31", 1000)],
+        )
+        provider = SECEdgarProvider(user_agent="test test@example.com")
+
+        provider.fetch_fundamentals("TEST", "0000320193", facts=facts)
+        provider.fetch_fundamentals_raw("TEST", "0000320193", facts=facts)
+
+        mock_fetch.assert_not_called()
+
+        provider.fetch_company_facts("0000320193")
+
+        mock_fetch.assert_called_once_with("0000320193")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ from src.scoring.candidate_features import ALL_CANDIDATES
 from src.scoring.monthly_features import (
     CANDIDATE_PRICE_LOOKBACK_DAYS,
     FEATURE_COLUMNS,
+    all_nan_feature_columns,
     build_monthly_dataset,
     fetch_candidate_price_history,
     fetch_fundamentals_raw,
@@ -228,6 +229,96 @@ class TestFetchMonthlyFeatures(unittest.TestCase):
         self.assertAlmostEqual(out["momentum_z"].iloc[0], 1.0)
         self.assertAlmostEqual(out["quality_z"].iloc[1], 6.0)
 
+    def test_month_start_without_current_month_bars_reuses_previous_snapshot(self):
+        conn = _FakeConn(
+            base_rows=_base_rows(),
+            price_rows=[r for r in _price_rows() if r[1] <= date(2024, 1, 31)],
+            fund_rows=_fund_rows(),
+            sector_rows=[("AAA", "Tech"), ("BBB", "Tech"), ("SPY", None)],
+        )
+
+        out = fetch_monthly_features(conn, date(2024, 2, 5))
+
+        self.assertEqual(len(out), 4)
+        self.assertEqual(list(out.columns), ["ticker", "month"] + FEATURE_COLUMNS)
+        self.assertTrue(all(type(m) is date for m in out["month"]))
+
+        feb = out[out["month"] == date(2024, 2, 1)]
+        jan = out[out["month"] == date(2024, 1, 1)]
+        candidate_cols = [c + "_z" for c in ALL_CANDIDATES]
+        # The fixture is too short for the long-window candidates (sue, the
+        # 252-day price features), so those are NaN in BOTH months — the
+        # point of this test is that February gets the SAME values January
+        # got (the reused snapshot), not NaNs everywhere.
+        pd.testing.assert_frame_equal(
+            jan.set_index("ticker")[candidate_cols],
+            feb.set_index("ticker")[candidate_cols],
+        )
+        non_null = [c for c in candidate_cols if feb[c].notna().any()]
+        self.assertIn("cash_to_assets_z", non_null)
+        self.assertIn("size_z", non_null)
+        self.assertTrue(feb["cash_to_assets_z"].notna().all())
+        self.assertTrue(feb["size_z"].notna().all())
+
+        # February has no bar of its own -> it reuses January's snapshot, so
+        # the candidate z-scores are identical for the same tickers.
+        feb_by_ticker = feb.set_index("ticker")
+        jan_by_ticker = jan.set_index("ticker")
+        for ticker in ("AAA", "BBB"):
+            self.assertAlmostEqual(
+                feb_by_ticker.loc[ticker, "cash_to_assets_z"],
+                jan_by_ticker.loc[ticker, "cash_to_assets_z"],
+                places=9,
+            )
+            self.assertAlmostEqual(
+                feb_by_ticker.loc[ticker, "size_z"],
+                jan_by_ticker.loc[ticker, "size_z"],
+                places=9,
+            )
+
+        candidate_cols = [c + "_z" for c in ALL_CANDIDATES]
+        pd.testing.assert_frame_equal(
+            jan[["ticker"] + candidate_cols].reset_index(drop=True),
+            feb[["ticker"] + candidate_cols].reset_index(drop=True),
+        )
+
+    def test_zscore_cross_section_excludes_tickers_not_in_base(self):
+        conn_a = _full_conn()
+
+        dates = pd.bdate_range("2023-12-15", "2024-02-29")
+        zzz_price_rows = []
+        for i, d in enumerate(dates):
+            close = 50.0 + (i % 5)
+            zzz_price_rows.append((
+                "ZZZ", d.date(), close, close * 1.02, close * 0.98,
+                close, 1000.0, close,
+            ))
+        quarters = [
+            date(2022, 12, 31), date(2023, 3, 31), date(2023, 6, 30),
+            date(2023, 9, 30), date(2023, 12, 31),
+        ]
+        zzz_fund_rows = [
+            (
+                "ZZZ", rd,
+                25.0, 500.0, 500.0, 900.0, 20.0, 1.0, 2.0, 3.0,
+                30.0, 10.0, 0.2, 900.0, 1000.0,
+            )
+            for rd in quarters
+        ]
+        conn_b = _FakeConn(
+            base_rows=_base_rows(),
+            price_rows=_price_rows() + zzz_price_rows,
+            fund_rows=_fund_rows() + zzz_fund_rows,
+            sector_rows=[("AAA", "Tech"), ("BBB", "Tech"), ("SPY", None), ("ZZZ", "Tech")],
+        )
+
+        out_a = fetch_monthly_features(conn_a, date(2024, 2, 29))
+        out_b = fetch_monthly_features(conn_b, date(2024, 2, 29))
+
+        # ZZZ has prices/fundamentals but no factor_scores row — it must not
+        # enter the peer group and shift every z-score.
+        pd.testing.assert_frame_equal(out_a.reset_index(drop=True), out_b.reset_index(drop=True))
+
     def test_fetch_monthly_features_queries_price_history_from_800_day_lookback(self):
         conn = _full_conn()
         as_of = date(2024, 2, 29)
@@ -342,6 +433,33 @@ class TestBuildMonthlyDataset(unittest.TestCase):
         bbb_jan = merged[(merged["ticker"] == "BBB") & (merged["month"] == date(2024, 1, 1))].iloc[0]
         self.assertAlmostEqual(bbb_jan["size_z"], 2.0)
         self.assertEqual(bbb_jan["outperform_label"], 1)
+
+
+class TestAllNanFeatureColumns(unittest.TestCase):
+    def test_lists_columns_that_are_entirely_nan_or_missing(self):
+        df = pd.DataFrame({
+            "ticker": ["AAA", "BBB"],
+            "month": [date(2024, 1, 1), date(2024, 1, 1)],
+        })
+        for c in FEATURE_COLUMNS:
+            df[c] = 1.0
+        df["size_z"] = np.nan
+        df = df.drop(columns=["sue_z"])
+
+        expected = [c for c in FEATURE_COLUMNS if c in ("sue_z", "size_z")]
+        self.assertEqual(all_nan_feature_columns(df), expected)
+
+    def test_returns_empty_list_when_every_feature_has_some_value(self):
+        df = pd.DataFrame({
+            "ticker": ["AAA", "BBB"],
+            "month": [date(2024, 1, 1), date(2024, 1, 1)],
+        })
+        for c in FEATURE_COLUMNS:
+            df[c] = 1.0
+        # A single missing value (not a whole-NaN column) must not be flagged.
+        df.loc[0, "size_z"] = np.nan
+
+        self.assertEqual(all_nan_feature_columns(df), [])
 
 
 if __name__ == "__main__":

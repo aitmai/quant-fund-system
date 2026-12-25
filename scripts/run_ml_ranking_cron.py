@@ -33,7 +33,7 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
-from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_monthly_features
+from src.scoring.monthly_features import FEATURE_COLUMNS, all_nan_feature_columns, fetch_monthly_features
 
 
 def _load_latest_model(cur):
@@ -90,6 +90,30 @@ def main():
                 sys.exit(1)
             latest_month = features["month"].max()
             features = features[features["month"] == latest_month].copy()
+
+            # Loud guard: if the price snapshot (and with it the 26 candidate
+            # columns) is missing for the latest month, the imputer would
+            # silently fill every candidate with its training median and the
+            # ranking would be driven by the 4 base factors alone. Refuse to
+            # score instead of writing misleading ml_rankings rows.
+            candidate_cols = FEATURE_COLUMNS[4:]
+            if all(features[c].isna().all() for c in candidate_cols):
+                print(
+                    f"ERROR: all {len(candidate_cols)} candidate feature columns are NaN for the latest "
+                    f"month {latest_month} as of {score_date} — no usable price snapshot exists for the "
+                    f"scoring window. Refusing to score on the 4 base factors alone; check "
+                    f"price_history freshness for the current month.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            empty_candidates = [c for c in candidate_cols if features[c].isna().all()]
+            if empty_candidates:
+                print(
+                    f"WARNING: candidate feature columns all-NaN for month {latest_month}: "
+                    f"{empty_candidates} — the model will impute them with training medians.",
+                    file=sys.stderr,
+                )
+                job.note(f"candidate columns all-NaN for {latest_month}: {empty_candidates}")
 
             X = features[FEATURE_COLUMNS]
             p_outperform = pipeline.predict_proba(X)[:, 1]
