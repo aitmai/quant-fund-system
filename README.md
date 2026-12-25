@@ -91,6 +91,33 @@ Two design calls made 2026-07-13 that DESIGN.md itself doesn't specify:
 Every run prints a diagnostic: how many active tickers are missing each
 factor, against the total active universe — not buried in a warning.
 
+Stage 3 ranking model evaluation lives in `src/scoring/evaluation.py`.
+Each retrain runs a purged walk-forward check: for every test month the
+pipeline is refitted on earlier months only, with a one-month embargo so
+the 21-trading-day label window cannot leak into the test month. It
+reports ROC-AUC and precision in the predicted top decile against the
+base rate. This measures out-of-sample ranking quality only. It is not
+a backtest. `scripts/evaluate_paper_portfolio.py` adds a separate,
+cost-aware paper-portfolio diagnostic using those out-of-sample scores and
+daily adjusted closes:
+
+```bash
+python scripts/evaluate_paper_portfolio.py --as-of-date 2026-07-15 --cost-bps 10
+```
+
+It equally weights the top-scored decile, rebalances at the first available
+close after each signal month-end, charges the configured basis-point cost
+on one-way turnover, and compares net total return and maximum drawdown
+with a monthly rebalanced equal-weight universe. Training labels are
+recomputed from adjusted closes between the same consecutive post-month-end
+execution dates, so the test target matches the simulated holding period
+instead of compounding overlapping 21-trading-day labels. The final
+unlabeled month is excluded until its next rebalance date is available.
+This remains a diagnostic, not the production backtest: it uses the
+existing retrospective universe, assumes close execution, and fails
+explicitly when held tickers have missing adjusted-price returns. Results
+are not investment advice.
+
 **Known gap, flagged not silently decided:** DESIGN.md specifies Quality
 as "ROE, margin stability, debt/equity," but the `fundamentals` table
 (built in Phase 1) has no margin-history column. `earnings_variance`
