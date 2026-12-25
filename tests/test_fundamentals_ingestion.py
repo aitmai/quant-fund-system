@@ -1,4 +1,5 @@
 import unittest
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 from src.ingestion import fundamentals_ingestion
@@ -53,12 +54,13 @@ class TestFundamentalsIngestionEarlyStop(unittest.TestCase):
 
         mock_provider_instance = MagicMock()
 
-        def fetch_side_effect(ticker, cik, conn=None):
+        def fetch_side_effect(ticker, cik, conn=None, facts=None):
             if ticker == "GOOD":
                 return []
             raise PriceProviderError("EDGAR outage", retryable=True)
 
         mock_provider_instance.fetch_fundamentals.side_effect = fetch_side_effect
+        mock_provider_instance.fetch_fundamentals_raw.return_value = []
         mock_provider_cls.return_value = mock_provider_instance
 
         summary = fundamentals_ingestion.run(MagicMock())
@@ -127,6 +129,94 @@ class TestGetCandidatesQuery(unittest.TestCase):
         self.assertIn("fetch_status = 'failed'", executed_sql)
         self.assertIn("last_attempt_at < NOW() - INTERVAL", executed_sql)
         self.assertIn(fundamentals_ingestion.FAILED_RETRY_COOLDOWN_DAYS, executed_params)
+
+
+class TestUpsertFundamentalsRawRows(unittest.TestCase):
+    """fundamentals_raw persistence — the raw XBRL line items the 30-feature
+    ML set computes its fundamental candidates from."""
+
+    def _conn(self):
+        conn = MagicMock()
+        cursor = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        return conn, cursor
+
+    def test_upsert_fundamentals_raw_rows_inserts_15_columns_in_order(self):
+        conn, cursor = self._conn()
+        row = {
+            "ticker": "AAA",
+            "report_date": date(2025, 12, 31),
+            "net_income": 1,
+            "equity": 2,
+            "liabilities": 3,
+            "cash": 4,
+            "operating_income": 5,
+            "depreciation": 6,
+            "interest_expense": 7,
+            "income_tax": 8,
+            "operating_cash_flow": 9,
+            "capex": 10,
+            "eps": 11,
+            "revenue": 12,
+            "shares": 13,
+        }
+
+        fundamentals_ingestion.upsert_fundamentals_raw_rows(conn, [row])
+
+        self.assertEqual(cursor.executemany.call_count, 1)
+        sql, params = cursor.executemany.call_args[0]
+        self.assertIn("INSERT INTO fundamentals_raw", sql)
+        self.assertIn("ON CONFLICT (ticker, report_date) DO UPDATE", sql)
+        self.assertIn("revenue = EXCLUDED.revenue", sql)
+        self.assertIn("shares = EXCLUDED.shares", sql)
+        self.assertEqual(sql.count("%s"), 15)
+        expected = (
+            "AAA", date(2025, 12, 31),
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        )
+        self.assertEqual(params, [expected])
+
+    def test_upsert_fundamentals_raw_rows_noop_on_empty_rows(self):
+        conn, cursor = self._conn()
+
+        fundamentals_ingestion.upsert_fundamentals_raw_rows(conn, [])
+
+        conn.cursor.assert_not_called()
+        cursor.executemany.assert_not_called()
+
+    @patch("src.ingestion.fundamentals_ingestion.time.sleep")
+    @patch("src.ingestion.fundamentals_ingestion.budget")
+    @patch("src.ingestion.fundamentals_ingestion.SECEdgarProvider")
+    @patch("src.ingestion.fundamentals_ingestion.upsert_fundamentals_raw_rows")
+    @patch("src.ingestion.fundamentals_ingestion.upsert_fundamentals_rows")
+    @patch("src.ingestion.fundamentals_ingestion.get_candidates")
+    @patch("src.ingestion.fundamentals_ingestion.seed_new_tickers")
+    def test_run_persists_raw_fundamentals_for_successful_ticker(
+        self, mock_seed, mock_get_candidates, mock_upsert_rows, mock_upsert_raw,
+        mock_provider_cls, mock_budget, mock_sleep,
+    ):
+        mock_budget.remaining_ticker_budget.return_value = (10, "")
+        mock_budget.get_config.return_value = {"calls_per_ticker": 1}
+        mock_get_candidates.return_value = [("AAA", 0, "0000320193")]
+        raw_rows = [{"ticker": "AAA", "report_date": date(2025, 12, 31), "net_income": 600}]
+        provider = MagicMock()
+        provider.fetch_fundamentals.return_value = []
+        provider.fetch_fundamentals_raw.return_value = raw_rows
+        mock_provider_cls.return_value = provider
+        conn = MagicMock()
+
+        summary = fundamentals_ingestion.run(conn)
+
+        self.assertEqual(summary["succeeded"], 1)
+        provider.fetch_company_facts.assert_called_once_with("0000320193")
+        provider.fetch_fundamentals.assert_called_once_with(
+            "AAA", "0000320193", conn=conn, facts=provider.fetch_company_facts.return_value
+        )
+        provider.fetch_fundamentals_raw.assert_called_once_with(
+            "AAA", "0000320193", facts=provider.fetch_company_facts.return_value
+        )
+        mock_upsert_rows.assert_called_once_with(conn, [])
+        mock_upsert_raw.assert_called_once_with(conn, raw_rows)
 
 
 if __name__ == "__main__":

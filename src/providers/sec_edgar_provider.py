@@ -72,6 +72,18 @@ _INCOME_TAX_TAGS = ("IncomeTaxExpenseBenefit",)
 _OPERATING_CASH_FLOW_TAGS = ("NetCashProvidedByUsedInOperatingActivities",)
 _CAPEX_TAGS = ("PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsForCapitalImprovements")
 _EPS_TAGS = ("EarningsPerShareDiluted", "EarningsPerShareBasic")
+# Revenue is NOT used by any derived ratio in fetch_fundamentals — it's
+# only needed for the raw line items persisted to `fundamentals_raw`
+# (candidate features: operating margin, asset turnover, capex intensity,
+# FCF margin). Same tag chain as the offline experiment's
+# scripts/build_local_experiment_data.py.
+_REVENUE_TAGS = (
+    "Revenues",
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "SalesRevenueNet",
+    "SalesRevenueGoodsNet",
+)
 _SHARES_OUTSTANDING_TAGS = ("CommonStockSharesOutstanding", "CommonStockSharesIssued")
 # Shares outstanding is often only in the `dei` taxonomy, not `us-gaap`.
 _SHARES_OUTSTANDING_DEI_TAGS = ("EntityCommonStockSharesOutstanding",)
@@ -109,6 +121,13 @@ class SECEdgarProvider:
                 retryable=False,
             )
 
+    def fetch_company_facts(self, cik: str) -> dict:
+        """Public entry point for the raw companyfacts JSON. Callers that
+        need both fetch_fundamentals() and fetch_fundamentals_raw() for the
+        same ticker fetch it once here and pass it to both via `facts=`,
+        instead of downloading the same multi-MB JSON twice."""
+        return self._fetch_company_facts(cik)
+
     def _fetch_company_facts(self, cik: str) -> dict:
         url = f"{EDGAR_BASE_URL}/CIK{_pad_cik(cik)}.json"
         try:
@@ -138,7 +157,7 @@ class SECEdgarProvider:
         except ValueError as exc:
             raise PriceProviderError(f"EDGAR returned non-JSON for CIK {cik}: {exc}", retryable=True)
 
-    def fetch_fundamentals(self, ticker: str, cik: str, conn=None) -> List[FundamentalsRow]:
+    def fetch_fundamentals(self, ticker: str, cik: str, conn=None, facts: Optional[dict] = None) -> List[FundamentalsRow]:
         """One call to EDGAR's companyfacts endpoint, then a lot of
         merging: XBRL facts arrive as one flat list PER CONCEPT (not per
         period like FMP's rows), so this pivots by period end-date first,
@@ -149,7 +168,8 @@ class SECEdgarProvider:
         FCF yield need shares × price from this system's own price_history).
         Pass None to skip those two fields entirely (e.g. in isolated tests).
         """
-        facts = self._fetch_company_facts(cik)
+        if facts is None:
+            facts = self._fetch_company_facts(cik)
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
         dei = facts.get("facts", {}).get("dei", {})
 
@@ -354,6 +374,77 @@ class SECEdgarProvider:
         _warn_if_ev_ebitda_mostly_failed(ticker, ev_ebitda_failure_reasons, len(results))
         _warn_if_fcf_yield_mostly_failed(ticker, fcf_yield_failure_reasons, len(results))
         return results
+
+    def fetch_fundamentals_raw(self, ticker: str, cik: str, facts: Optional[dict] = None) -> List[dict]:
+        """Raw XBRL line items per report date — the same values
+        fetch_fundamentals derives its ratios from, extracted and returned
+        separately so they can be persisted into `fundamentals_raw`. Pass
+        `facts` (from fetch_company_facts) to reuse an already-downloaded
+        companyfacts payload instead of fetching it again."""
+        if facts is None:
+            facts = self._fetch_company_facts(cik)
+        return extract_raw_fundamentals(ticker, facts)
+
+
+def extract_raw_fundamentals(ticker: str, facts: dict) -> List[dict]:
+    """Raw XBRL line items per report date, using the same tag chains and
+    lookups the provider uses (so the values line up with its derived
+    ratios).
+
+    fetch_fundamentals computes five ratios and discards the raw numbers
+    they were built from; candidate ML features (size, operating margin,
+    asset turnover, capex intensity, FCF margin, ...) need those raw
+    numbers persisted directly, so this reads the exact same XBRL fields
+    the ratio calculations use rather than re-deriving them differently.
+    """
+    us = facts.get("facts", {}).get("us-gaap", {})
+    dei = facts.get("facts", {}).get("dei", {})
+
+    ni = _collect_duration_facts(us, _NET_INCOME_TAGS)
+    equity = _collect_instant_facts(us, _EQUITY_TAGS)
+    liab = _collect_instant_facts(us, _LIABILITIES_TAGS)
+    if not liab:
+        liab = _sum_period_dicts(
+            _collect_instant_facts(us, _LIABILITIES_CURRENT_TAGS),
+            _collect_instant_facts(us, _LIABILITIES_NONCURRENT_TAGS),
+        )
+    cash = _collect_instant_facts(us, _CASH_TAGS)
+    op_income = _collect_duration_facts(us, _OPERATING_INCOME_TAGS)
+    dep = _collect_duration_facts(us, _DEPRECIATION_TAGS)
+    interest = _collect_duration_facts(us, _INTEREST_EXPENSE_TAGS)
+    tax = _collect_duration_facts(us, _INCOME_TAX_TAGS)
+    ocf = _collect_duration_facts(us, _OPERATING_CASH_FLOW_TAGS)
+    capex = _collect_duration_facts(us, _CAPEX_TAGS)
+    eps = _collect_duration_facts(us, _EPS_TAGS)
+    revenue = _collect_duration_facts(us, _REVENUE_TAGS)
+
+    shares_us = _collect_instant_facts(us, _SHARES_OUTSTANDING_TAGS)
+    shares_dei = _collect_instant_facts(dei, _SHARES_OUTSTANDING_DEI_TAGS)
+    shares = {**shares_dei, **shares_us}
+    if not shares:
+        shares = _collect_duration_facts(us, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)
+
+    report_dates = sorted(ni.keys()) or sorted(equity.keys())
+    out = []
+    for rd in report_dates:
+        out.append({
+            "ticker": ticker,
+            "report_date": rd,
+            "net_income": ni.get(rd),
+            "equity": _nearest(equity, rd),
+            "liabilities": _nearest(liab, rd),
+            "cash": _nearest(cash, rd),
+            "operating_income": _nearest(op_income, rd),
+            "depreciation": _nearest(dep, rd),
+            "interest_expense": _nearest(interest, rd),
+            "income_tax": _nearest(tax, rd),
+            "operating_cash_flow": _nearest(ocf, rd),
+            "capex": _nearest(capex, rd),
+            "eps": _nearest(eps, rd),
+            "revenue": _nearest(revenue, rd),
+            "shares": _nearest_shares(shares, rd),
+        })
+    return out
 
 
 def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:

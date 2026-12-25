@@ -64,7 +64,7 @@ from sklearn.preprocessing import StandardScaler
 
 from src.db import get_connection
 from src.job_run import JobRun
-from src.scoring.monthly_features import FEATURE_COLUMNS, build_monthly_dataset
+from src.scoring.monthly_features import FEATURE_COLUMNS, all_nan_feature_columns, build_monthly_dataset
 
 TRAINING_WINDOW_MONTHS = 36
 MODEL_TYPE = "logistic_regression"
@@ -96,21 +96,63 @@ def main():
                 )
                 sys.exit(1)
 
+            missing_cols = all_nan_feature_columns(dataset)
+            if missing_cols:
+                print(
+                    f"ERROR: {len(missing_cols)} of {len(FEATURE_COLUMNS)} feature columns are entirely "
+                    f"NaN in the training window ({dataset['month'].min()} to {dataset['month'].max()}): "
+                    f"{missing_cols}. SimpleImputer would drop them and the fitted model would silently "
+                    f"have fewer features than FEATURE_COLUMNS while recording all "
+                    f"{len(FEATURE_COLUMNS)} names. Run scripts/backfill_fundamentals_raw.py first "
+                    f"(and check price_history coverage), then retrain.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+
+            with conn.cursor() as cur:
+                cur.execute("SELECT MAX(report_date) FROM fundamentals_raw")
+                latest_raw_report_date = cur.fetchone()[0]
+            if latest_raw_report_date is None:
+                print(
+                    "WARNING: fundamentals_raw is empty — the 12 fundamental/size candidate features "
+                    "are being trained on entirely imputed values.",
+                    file=sys.stderr,
+                )
+            else:
+                raw_age_days = (as_of_date - latest_raw_report_date).days
+                if raw_age_days > 180:
+                    print(
+                        f"WARNING: newest fundamentals_raw report_date is {latest_raw_report_date} "
+                        f"({raw_age_days} days before as_of_date) — fundamentals_raw is going stale; "
+                        f"refresh it via scripts/run_ingestion_cron.py --only fundamentals or "
+                        f"scripts/backfill_fundamentals_raw.py.",
+                        file=sys.stderr,
+                    )
+
             X = dataset[FEATURE_COLUMNS]
             y = dataset["outperform_label"]
 
             pipeline = Pipeline([
                 ("imputer", SimpleImputer(strategy="median")),
                 ("scaler", StandardScaler()),
-                ("classifier", LogisticRegression(max_iter=1000)),
+                ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced")),
             ])
             pipeline.fit(X, y)
+
+            classifier = pipeline.named_steps["classifier"]
+            if classifier.coef_.shape[1] != len(FEATURE_COLUMNS):
+                print(
+                    f"ERROR: the fitted model has {classifier.coef_.shape[1]} coefficients but "
+                    f"FEATURE_COLUMNS has {len(FEATURE_COLUMNS)} entries — refusing to persist a "
+                    f"model whose recorded feature_names would mislabel its coefficients.",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
 
             train_accuracy = pipeline.score(X, y)
             positive_rate = float(y.mean())
             predicted_positive_rate = float(pipeline.predict(X).mean())
 
-            classifier = pipeline.named_steps["classifier"]
             coefficients = dict(zip(FEATURE_COLUMNS, classifier.coef_[0].tolist()))
             intercept = float(classifier.intercept_[0])
 
