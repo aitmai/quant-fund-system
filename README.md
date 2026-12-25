@@ -88,6 +88,16 @@ Two design calls made 2026-07-13 that DESIGN.md itself doesn't specify:
   imputes a neutral/zero score — an imputed "average" would tell Stage
   3's model something false about a ticker we genuinely have no data on.
 
+A later addition, also not specified by DESIGN.md:
+- **Each sector's raw values are winsorized before z-scoring.** Values
+  further than 3 robust standard deviations (MAD-based) from the sector
+  median are clipped to that boundary. This stops one extreme value, such
+  as ROE on a near-zero equity base, from inflating the sector's standard
+  deviation and squashing every other ticker toward zero. Rankings are
+  unchanged and clipped tickers stay in. Clean data is scored exactly as
+  before. Set `WINSOR_ROBUST_Z = None` in `src/scoring/zscore.py` to
+  disable it.
+
 Every run prints a diagnostic: how many active tickers are missing each
 factor, against the total active universe — not buried in a warning.
 
