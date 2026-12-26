@@ -21,17 +21,18 @@ load_dotenv()
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring import run_factor_scoring
+from src.trading_session import latest_completed_session
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run weekly factor scoring (momentum, low-vol, quality, value).")
     parser.add_argument("--manual", action="store_true")
     parser.add_argument("--triggered-by", default=None)
-    parser.add_argument("--score-date", default=None, help="YYYY-MM-DD; defaults to today (mainly for backtest/manual re-runs)")
+    parser.add_argument("--score-date", default=None, help="YYYY-MM-DD; defaults to the last completed US session (mainly for backtest/manual re-runs)")
     args = parser.parse_args()
 
     run_type = "manual" if args.manual else "cron"
-    score_date = date.fromisoformat(args.score_date) if args.score_date else None
+    score_date = date.fromisoformat(args.score_date) if args.score_date else latest_completed_session()
     conn = get_connection()
 
     try:
