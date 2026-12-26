@@ -1,0 +1,5 @@
+# Test-only dependencies, kept separate from requirements.txt so production
+# installs stay byte-identical. Pinned for the same reproducibility reason as
+# requirements.txt (DESIGN.md §8.4 fix #6): a test-runner behavior change
+# should never land implicitly mid-backtest.
+pytest==8.3.5
