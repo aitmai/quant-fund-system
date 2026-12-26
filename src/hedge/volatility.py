@@ -60,6 +60,20 @@ def realized_volatility_annualized(returns_pct: pd.Series, window: int = 21) -> 
     return float((daily_std_pct / 100.0) * np.sqrt(TRADING_DAYS_PER_YEAR))
 
 
+def blended_volatility_annualized(
+    returns_pct: pd.Series, short_window: int = 21, long_window: int = 252
+) -> Optional[float]:
+    """Average of short- and long-window realized volatility, so one unusually
+    quiet or wild month doesn't dominate the estimate. Uses the short window
+    alone when there is less than `long_window` of history; returns None when
+    there isn't enough for the short window either."""
+    short_vol = realized_volatility_annualized(returns_pct, window=short_window)
+    long_vol = realized_volatility_annualized(returns_pct, window=long_window)
+    if short_vol is None or long_vol is None:
+        return short_vol
+    return (short_vol + long_vol) / 2
+
+
 def garch_forecast_annualized(returns_pct: pd.Series, horizon: int = 1) -> Optional[float]:
     """Fits a GARCH(1,1) model (zero-mean, normal innovations — the
     standard baseline spec) on `returns_pct` and returns the
