@@ -15,12 +15,12 @@ contribution from every position, hence "risk-parity" — a volatile
 stock gets a smaller dollar bet so its RISK contribution matches a calm
 stock's larger dollar bet).
 
-Realized vol reuses src/hedge/volatility.py's daily_returns_pct() +
-realized_volatility_annualized() unchanged — same trailing-21-day
-annualized-decimal calculation already built and verified for the hedge
-sleeve, applied here to individual equities instead of SPY. Reusing it
-rather than reimplementing keeps exactly one volatility convention in
-this codebase, not two subtly different ones.
+Realized vol is the average of trailing 21-day and 252-day volatility
+(src/hedge/volatility.py's blended_volatility_annualized()), in the same
+annualized-decimal units as the hedge sleeve. A candidate with less than
+252 trading days of returns is sized on 21-day vol alone and logged via
+job.note(). Set RISK_SIZING_LONG_VOL_WINDOW_DAYS=21 to size every
+candidate on 21-day vol alone.
 
 KNOWN v1 LIMITATIONS (explicit open items, same pattern as this repo's
 other phase addenda):
@@ -61,12 +61,13 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from src.db import get_connection
-from src.hedge.volatility import daily_returns_pct, realized_volatility_annualized
+from src.hedge.volatility import blended_volatility_annualized, daily_returns_pct
 from src.job_run import JobRun
 
 BASE_DOLLAR_AMOUNT = float(os.environ.get("RISK_SIZING_BASE_DOLLAR_AMOUNT", "1000"))
 TARGET_VOLATILITY = float(os.environ.get("RISK_SIZING_TARGET_VOLATILITY", "0.15"))  # DESIGN.md default, ~S&P 500 long-run vol
 REALIZED_VOL_WINDOW_DAYS = 21  # matches src/hedge/volatility.py's own default (~1 trading month)
+LONG_VOL_WINDOW_DAYS = int(os.environ.get("RISK_SIZING_LONG_VOL_WINDOW_DAYS", "252"))  # ~1 trading year
 DAILY_PICKS_COUNT = int(os.environ.get("DAILY_PICKS_COUNT", "10"))
 PRICE_HISTORY_LOOKBACK_DAYS = 60  # calendar-day buffer so 21 TRADING days of history is available even across weekends
 
@@ -110,15 +111,15 @@ def _fetch_stage4_accepted(cur, score_date):
     return cur.fetchall()
 
 
-def _fetch_realized_vol(cur, ticker, as_of_date):
+def _fetch_realized_vol(cur, job, ticker, as_of_date):
     cur.execute(
         """
-        SELECT close FROM price_history
+        SELECT COALESCE(adj_close, close) FROM price_history
         WHERE ticker = %s AND date <= %s
         ORDER BY date DESC
         LIMIT %s
         """,
-        (ticker, as_of_date, REALIZED_VOL_WINDOW_DAYS + 5),  # small buffer for pct_change's leading NaN
+        (ticker, as_of_date, LONG_VOL_WINDOW_DAYS + 5),  # small buffer for pct_change's leading NaN
     )
     rows = cur.fetchall()
     if len(rows) < REALIZED_VOL_WINDOW_DAYS:
@@ -127,7 +128,9 @@ def _fetch_realized_vol(cur, ticker, as_of_date):
     import pandas as pd
     prices = pd.Series(closes)
     returns_pct = daily_returns_pct(prices)
-    return realized_volatility_annualized(returns_pct, window=REALIZED_VOL_WINDOW_DAYS)
+    if REALIZED_VOL_WINDOW_DAYS <= len(returns_pct) < LONG_VOL_WINDOW_DAYS:
+        job.note(f"{ticker}: only {len(returns_pct)} daily returns, sized on {REALIZED_VOL_WINDOW_DAYS}-day vol alone")
+    return blended_volatility_annualized(returns_pct, REALIZED_VOL_WINDOW_DAYS, LONG_VOL_WINDOW_DAYS)
 
 
 def main():
@@ -149,7 +152,7 @@ def main():
 
                 sized = []
                 for ticker, final_rank in accepted:
-                    realized_vol = _fetch_realized_vol(cur, ticker, score_date)
+                    realized_vol = _fetch_realized_vol(cur, job, ticker, score_date)
                     if realized_vol is None or realized_vol <= 0:
                         job.note(f"{ticker}: insufficient price history for realized vol, skipped")
                         continue

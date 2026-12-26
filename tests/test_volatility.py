@@ -5,6 +5,7 @@ import pandas as pd
 
 from src.hedge.volatility import (
     MIN_OBSERVATIONS_FOR_GARCH,
+    blended_volatility_annualized,
     daily_returns_pct,
     garch_forecast_annualized,
     realized_volatility_annualized,
@@ -42,6 +43,31 @@ class TestRealizedVolatilityAnnualized(unittest.TestCase):
         combined = pd.concat([flat, volatile], ignore_index=True)
         vol = realized_volatility_annualized(combined, window=21)
         self.assertGreater(vol, 0.2)  # clearly reflects the volatile tail, not near-zero
+
+
+class TestBlendedVolatilityAnnualized(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.RandomState(0)
+        wild_year = rng.normal(0, 3.0, 231)
+        quiet_month = rng.normal(0, 0.5, 21)
+        self.returns_pct = pd.Series(np.concatenate([wild_year, quiet_month]))
+
+    def test_is_the_average_of_both_windows(self):
+        short_vol = realized_volatility_annualized(self.returns_pct, window=21)
+        long_vol = realized_volatility_annualized(self.returns_pct, window=252)
+        blended = blended_volatility_annualized(self.returns_pct)
+        self.assertAlmostEqual(blended, (short_vol + long_vol) / 2)
+        self.assertGreater(blended, 2 * short_vol)  # the quiet month no longer hides the wild year
+
+    def test_uses_short_window_alone_below_long_window(self):
+        returns_pct = self.returns_pct.tail(251)
+        self.assertEqual(
+            blended_volatility_annualized(returns_pct),
+            realized_volatility_annualized(returns_pct, window=21),
+        )
+
+    def test_insufficient_history_for_short_window_returns_none(self):
+        self.assertIsNone(blended_volatility_annualized(self.returns_pct.tail(20)))
 
 
 class TestGarchForecastAnnualized(unittest.TestCase):

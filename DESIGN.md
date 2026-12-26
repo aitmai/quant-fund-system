@@ -70,6 +70,7 @@ This is a **systematic rules-based strategy**, not a purely statistical "quant m
 - **Computes:** `Position_size = Base_$1000 × (Target_vol / Stock_realized_vol)`. Default **target volatility = 15% annualized** (roughly in line with the S&P 500's own long-run volatility — a neutral starting point).
   - Higher target vol → larger dollar allocations, more aggressive, higher swings.
   - Lower target vol → smaller allocations across the board, smoother but more conservative.
+- **Stock_realized_vol** is the average of 21-day and 252-day realized volatility, so one unusually quiet or wild month does not dominate the size. Stocks with less than a year of prices use the 21-day figure alone. Comparison with other methods: `notebooks/stage5_volatility_study.ipynb`.
 - **Output:** Final daily dollar allocation to the top name(s).
 - **Cadence:** Daily cron, before market open + manual GUI trigger.
 
