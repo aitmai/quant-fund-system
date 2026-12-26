@@ -36,6 +36,15 @@ from psycopg2.extras import execute_values
 HORIZON_TRADING_DAYS = int(os.environ.get("LABEL_HORIZON_TRADING_DAYS", "21"))
 TOP_DECILE_THRESHOLD = float(os.environ.get("LABEL_TOP_DECILE_THRESHOLD", "0.90"))
 
+# A start price can be "at or before" score_date yet weeks old if the ticker
+# halted: price_history only holds rows for actual trading days (ingestion
+# upserts provider bars; nothing forward-fills). Measuring a forward return
+# from that stale price spans a resumption gap nobody could have traded, so
+# the label is misaligned even though no future information leaked. Same rule
+# as zscore.py: missing, not imputed — exclude rather than mislabel.
+# 7 calendar days clears ordinary weekends and holiday closures.
+MAX_START_STALENESS_DAYS = int(os.environ.get("LABEL_MAX_START_STALENESS_DAYS", "7"))
+
 # Upserts are committed in chunks rather than one giant transaction —
 # a single executemany() across a full multi-year backfill (tens of
 # thousands of rows) can exceed Supabase's pooler statement_timeout,
@@ -116,13 +125,19 @@ def _forward_return_for_ticker(ticker_prices: Optional[pd.DataFrame], score_date
     from before it would have been known), then looks exactly `horizon`
     ROWS further in this ticker's own series (real trading days, not
     calendar days) for the end observation. Returns None if either side
-    isn't available yet."""
+    isn't available yet, or if the start price is more than
+    MAX_START_STALENESS_DAYS calendar days older than score_date (halt or
+    data gap): that price was not tradable at scoring time, so the measured
+    return would be misaligned. Exclude rather than mislabel."""
     if ticker_prices is None or ticker_prices.empty:
         return None
     on_or_before = ticker_prices[ticker_prices["date"] <= score_date]
     if on_or_before.empty:
         return None
     start_idx = on_or_before.index[-1]
+    start_date = ticker_prices.loc[start_idx, "date"]
+    if (pd.Timestamp(score_date) - pd.Timestamp(start_date)).days > MAX_START_STALENESS_DAYS:
+        return None  # stale start (halt/data gap): no label, not a wrong one
     end_idx = start_idx + horizon
     if end_idx >= len(ticker_prices):
         return None  # forward window hasn't concluded yet
