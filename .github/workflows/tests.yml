@@ -1,0 +1,26 @@
+# Runs the full unit suite on every push and PR. The suite is pure/mocked —
+# no database, network, or secrets — so it gates changes safely on public
+# runners. Until now the 200+ tests only ran when someone remembered to run
+# them locally; a regression in point-in-time label logic could land silently.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run tests
+        run: python -m pytest tests/ -q

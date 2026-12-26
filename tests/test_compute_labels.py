@@ -153,5 +153,53 @@ class TestComputeLabels(unittest.TestCase):
         self.assertNotIn("TOOSOON", upserted_df["ticker"].values)
 
 
+class TestForwardReturnStaleness(unittest.TestCase):
+    """A start price can be 'at or before' score_date yet weeks old if the
+    ticker halted. Measuring a forward return from that price spans a gap
+    nobody could have traded, so the label is misaligned. Same rule as
+    zscore.py: missing, not imputed — return None instead of a wrong number.
+
+    patch.object(..., create=True) keeps these tests runnable both before
+    the guard exists (red) and after (green), and independent of whatever
+    LABEL_MAX_START_STALENESS_DAYS the caller's environment happens to set.
+    """
+
+    def test_halted_start_returns_none_not_a_gap_return(self):
+        # Last trade 9 Jan at 10; halt; resumes 9 Feb at 5. Scored 2 Feb,
+        # the unguarded code measures from the untradable 10 and returns
+        # -50.0 — a label for a trade nobody could have made.
+        df = _price_series("AAA",
+                           [date(2026, 1, 9), date(2026, 2, 9), date(2026, 2, 10)],
+                           [10.0, 5.0, 5.0])
+        with patch.object(compute_labels, "MAX_START_STALENESS_DAYS", 7, create=True):
+            self.assertIsNone(
+                compute_labels._forward_return_for_ticker(df, date(2026, 2, 2), horizon=2))
+
+    def test_start_seven_days_old_is_still_accepted(self):
+        # 7 calendar days clears ordinary weekends and holiday closures —
+        # the guard must not reject normal short gaps.
+        df = _price_series("AAA", [date(2026, 1, 5), date(2026, 1, 13)], [100.0, 110.0])
+        with patch.object(compute_labels, "MAX_START_STALENESS_DAYS", 7, create=True):
+            result = compute_labels._forward_return_for_ticker(df, date(2026, 1, 12), horizon=1)
+        self.assertAlmostEqual(result, 10.0, places=6)
+
+    def test_start_eight_days_old_is_rejected(self):
+        # One day past the limit: exclude rather than mislabel.
+        df = _price_series("AAA", [date(2026, 1, 5), date(2026, 1, 14)], [100.0, 110.0])
+        with patch.object(compute_labels, "MAX_START_STALENESS_DAYS", 7, create=True):
+            self.assertIsNone(
+                compute_labels._forward_return_for_ticker(df, date(2026, 1, 13), horizon=1))
+
+    def test_nan_start_price_returns_none(self):
+        df = _price_series("AAA", [date(2026, 1, 1), date(2026, 1, 2)], [float("nan"), 101.0])
+        self.assertIsNone(
+            compute_labels._forward_return_for_ticker(df, date(2026, 1, 1), horizon=1))
+
+    def test_nan_end_price_returns_none(self):
+        df = _price_series("AAA", [date(2026, 1, 1), date(2026, 1, 2)], [100.0, float("nan")])
+        self.assertIsNone(
+            compute_labels._forward_return_for_ticker(df, date(2026, 1, 1), horizon=1))
+
+
 if __name__ == "__main__":
     unittest.main()
