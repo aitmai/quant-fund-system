@@ -34,6 +34,7 @@ load_dotenv()
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_monthly_features
+from src.trading_session import latest_completed_session
 
 
 def _load_latest_model(cur):
@@ -68,10 +69,10 @@ def _load_latest_model(cur):
 
 def main():
     parser = argparse.ArgumentParser(description="Score today's candidates against the latest Stage 3 model.")
-    parser.add_argument("--score-date", help="Score as of this date, YYYY-MM-DD. Defaults to today.")
+    parser.add_argument("--score-date", help="Score as of this date, YYYY-MM-DD. Defaults to the last completed US session.")
     parser.add_argument("--triggered-by", default=None)
     args = parser.parse_args()
-    score_date = date.fromisoformat(args.score_date) if args.score_date else date.today()
+    score_date = date.fromisoformat(args.score_date) if args.score_date else latest_completed_session()
 
     conn = get_connection()
     try:

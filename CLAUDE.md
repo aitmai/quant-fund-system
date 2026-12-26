@@ -132,6 +132,10 @@ python -m pytest -q
   cron script should support both a scheduled run and a `--manual
   --triggered-by <name>` invocation; keep this dual interface if you add
   a new stage script
+- **Date pipeline output by trading session, not `date.today()`** — runners
+  are on UTC and scheduled jobs start hours late, often after midnight UTC.
+  Stages 2–5 default to `latest_completed_session()` in
+  `src/trading_session.py`
 - Separate ingestion budgets per data type (price vs. fundamentals) —
   don't merge these tracking mechanisms
 - Retryable failures (rate limits, timeouts, throttled/empty responses)
