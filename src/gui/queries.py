@@ -14,6 +14,7 @@ everything else — they just currently return empty results. That's the
 honest state of the system today, not a placeholder.
 """
 
+import bisect
 from datetime import date, timedelta
 
 # Pipeline stages, in Stage order, mapped to the exact job_runs.stage
@@ -133,33 +134,93 @@ def get_latest_portfolio_risk_snapshot(conn):
 # ---------------------------------------------------------------- 11.2 Returns
 
 def get_trailing_returns(conn):
-    """Portfolio vs S&P 500 return over each trailing horizon. A horizon
-    beyond the fund's actual track record renders 'Insufficient history'
-    rather than a fabricated number (DESIGN.md §11.2) — determined here by
-    checking whether a snapshot actually exists on/before that horizon's
-    start date, not just by whether the query returns a row."""
-    with conn.cursor() as cur:
-        cur.execute("SELECT MIN(snapshot_date) AS earliest FROM portfolio_snapshots")
-        earliest_row = cur.fetchone()
-        earliest = earliest_row["earliest"] if earliest_row else None
+    """Portfolio return earned OVER each trailing window (DESIGN.md §11.2).
 
+    For every horizon, the number shown is the return from the last
+    snapshot on-or-before (today - horizon) to the LATEST snapshot —
+    not cumulative_return_pct as of today. The original implementation
+    returned the latest since-inception cumulative return for every
+    horizon that had any history at all, so every populated row showed
+    the SAME number: a 1-month row displaying the fund's entire
+    track-record return. DESIGN.md §11.2 asks for "portfolio return ...
+    over the same window", sampled at each trailing horizon relative to
+    today's date — a 1-month return is only a 1-month return if it's
+    measured from a 1-month-ago snapshot.
+
+    The window return is derived from cumulative_return_pct exactly as
+    DESIGN.md §11.2 specifies ("computed directly from
+    portfolio_snapshots.cumulative_return_pct"). Because cumulative
+    return is measured against a fixed initial_capital,
+    (1 + c_latest) / (1 + c_start) - 1 cancels initial_capital out and
+    equals the nav-to-nav window return — no separate returns table
+    needed, still a read-only view over existing data.
+
+    One query pulls the whole snapshot series (one row per trading day
+    since inception — thousands of rows at most), then each horizon is
+    a binary search in memory. Seven per-horizon point queries would
+    repeat the one-query-not-per-ticker discipline data_fetch.py's
+    docstring warns about, for no benefit at this table's size.
+
+    'Insufficient history' (has_history=False) now falls out of the
+    same search: a horizon with no snapshot on-or-before its start date
+    has no window to measure — equivalent to the previous separate
+    MIN(snapshot_date) check, but decided where the window start is
+    already being resolved.
+
+    The benchmark column stays None: no S&P 500 return series exists in
+    this schema yet (DESIGN.md §11.2's comparison is unimplemented) —
+    left None deliberately rather than silently omitted, so the template
+    can say so.
+    """
+    with conn.cursor() as cur:
         cur.execute(
-            "SELECT * FROM portfolio_snapshots ORDER BY snapshot_date DESC LIMIT 1"
+            """
+            SELECT snapshot_date, cumulative_return_pct
+            FROM portfolio_snapshots
+            ORDER BY snapshot_date ASC
+            """
         )
-        latest = cur.fetchone()
+        snapshots = cur.fetchall()
 
     results = []
+    if not snapshots:
+        return [
+            {"label": label, "has_history": False,
+             "portfolio_return_pct": None, "benchmark_return_pct": None}
+            for label, _days in TRAILING_HORIZONS
+        ]
+
+    # NUMERIC columns arrive as decimal.Decimal — cast at the boundary,
+    # same lesson as data_fetch.py: Decimal leaking into arithmetic with
+    # floats raises TypeError deep inside pandas/numpy-style reductions.
+    dates = [row["snapshot_date"] for row in snapshots]
+    latest_cum = snapshots[-1]["cumulative_return_pct"]
+    latest_cum = float(latest_cum) if latest_cum is not None else None
+
     today = date.today()
     for label, days in TRAILING_HORIZONS:
         horizon_start = today - timedelta(days=days)
-        has_history = earliest is not None and earliest <= horizon_start
+        # Last snapshot on-or-before the window's start date: never uses
+        # a snapshot from after the window began (point-in-time), and
+        # sparse snapshot spacing can only widen the window slightly,
+        # never shrink it below the requested horizon.
+        start_idx = bisect.bisect_right(dates, horizon_start) - 1
+        has_history = start_idx >= 0
+
+        window_return = None
+        if has_history and latest_cum is not None:
+            start_cum = snapshots[start_idx]["cumulative_return_pct"]
+            if start_cum is not None:
+                start_cum = float(start_cum)
+                if 1.0 + start_cum / 100.0 > 0:
+                    window_return = (
+                        (1.0 + latest_cum / 100.0) / (1.0 + start_cum / 100.0) - 1.0
+                    ) * 100.0
+
         results.append({
             "label": label,
             "has_history": has_history,
-            "portfolio_return_pct": latest["cumulative_return_pct"] if (has_history and latest) else None,
-            # Benchmark comparison needs its own S&P 500 series, not yet
-            # ingested anywhere in this schema — left None deliberately
-            # rather than silently omitted, so the template can say so.
+            "portfolio_return_pct": window_return,
             "benchmark_return_pct": None,
         })
     return results
