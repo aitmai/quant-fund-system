@@ -26,9 +26,25 @@ math yet.
 import re
 import sys
 from datetime import date
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from . import index_sources
+
+# A sync that wants to remove more than this share of the active index
+# tickers is treated as a bad download, not as real index turnover. The
+# scheduled runs of Oct-Dec 2026 removed 3, 0 and 1 of 503 tickers; 5%
+# (25 of 503) sits well above that and well below a half-loaded page. It is
+# a judgment call, not an estimated parameter.
+MAX_REMOVAL_FRACTION = 0.05
+# Floor, so a small universe can still lose a few names in one sync.
+MIN_REMOVAL_LIMIT = 5
+
+
+class UniverseSyncAborted(RuntimeError):
+    """The fetched constituent list can't be trusted, so nothing was
+    written. An out-of-date universe is recoverable; an emptied one stops
+    ingestion and scoring, and leaves false removals in universe_changes,
+    which DESIGN.md §8.2 relies on for point-in-time membership."""
 
 
 def parse_bare_ticker_list(text: str) -> List[str]:
@@ -50,21 +66,48 @@ def parse_bare_ticker_list(text: str) -> List[str]:
     return tickers
 
 
-def _fetch_selected_sources(include_sp500: bool, include_russell1000: bool) -> Dict[str, dict]:
-    """Returns {ticker: {company_name, sector, source_index}}, deduped
-    (Russell 1000 constituent info wins on overlap since it's the broader
-    index and this repo treats S&P 500 as informational tagging only)."""
+def _fetch_selected_sources(include_sp500: bool, include_russell1000: bool) -> Tuple[Dict[str, dict], bool]:
+    """Returns ({ticker: {company_name, sector, source_index}}, complete),
+    deduped (Russell 1000 constituent info wins on overlap since it's the
+    broader index and this repo treats S&P 500 as informational tagging
+    only). `complete` is False if Russell 1000 was requested but came back
+    empty, meaning the list can't be used to decide what to remove.
+
+    The fetchers return [] on failure rather than raising, so an empty list
+    here always means "no data", never "the index has no members"."""
     combined: Dict[str, dict] = {}
+    complete = True
 
     if include_sp500:
-        for row in index_sources.fetch_sp500_constituents():
+        sp500_rows = index_sources.fetch_sp500_constituents()
+        if not sp500_rows:
+            raise UniverseSyncAborted("S&P 500 constituent list came back empty; universe left unchanged.")
+        for row in sp500_rows:
             combined[row["ticker"]] = {**row, "source_index": "sp500"}
 
     if include_russell1000:
-        for row in index_sources.fetch_russell1000_constituents():
+        russell_rows = index_sources.fetch_russell1000_constituents()
+        # Best-effort source (see index_sources.py), so this alone doesn't
+        # fail the sync.
+        complete = bool(russell_rows)
+        for row in russell_rows:
             combined[row["ticker"]] = {**row, "source_index": "russell1000"}
 
-    return combined
+    if not combined:
+        raise UniverseSyncAborted("No constituents fetched from any source; universe left unchanged.")
+
+    return combined, complete
+
+
+def _check_removal_count(removing: int, active: int) -> None:
+    limit = max(MIN_REMOVAL_LIMIT, int(active * MAX_REMOVAL_FRACTION))
+    if removing > limit:
+        raise UniverseSyncAborted(
+            f"Sync would deactivate {removing} of {active} active index tickers (limit {limit}); "
+            f"universe left unchanged. Either the constituent list is incomplete, or this run left out "
+            f"an index synced earlier (see --include-russell1000). If the change is genuine, rerun "
+            f"scripts/run_universe_sync.py with --allow-large-removal."
+        )
 
 
 def sync_index_universe(
@@ -73,12 +116,17 @@ def sync_index_universe(
     include_russell1000: bool = False,
     run_type: str = "cron",
     triggered_by: Optional[str] = None,
+    allow_large_removal: bool = False,
 ) -> dict:
     """Diff fetched index constituents against the current auto-sourced
     universe. Adds new tickers, deactivates ones that dropped out of the
     index. Never touches manually-added tickers (source='manual') even
-    if they're absent from the index feeds."""
-    fetched = _fetch_selected_sources(include_sp500, include_russell1000)
+    if they're absent from the index feeds.
+
+    Raises UniverseSyncAborted, before writing anything, if the fetched
+    list is empty or would remove an implausible share of the universe.
+    `allow_large_removal` lifts the second check only."""
+    fetched, complete = _fetch_selected_sources(include_sp500, include_russell1000)
     fetched_tickers: Set[str] = set(fetched.keys())
 
     with conn:
@@ -88,6 +136,12 @@ def sync_index_universe(
 
     to_add = fetched_tickers - current_auto_tickers
     to_remove = current_auto_tickers - fetched_tickers
+    removals_skipped = 0
+    if not complete:
+        removals_skipped = len(to_remove)
+        to_remove = set()
+    elif not allow_large_removal:
+        _check_removal_count(len(to_remove), len(current_auto_tickers))
     today = date.today()
 
     with conn:
@@ -151,7 +205,12 @@ def sync_index_universe(
                         (cik, ticker),
                     )
 
-    return {"added": len(to_add), "removed": len(to_remove), "total_fetched": len(fetched_tickers)}
+    return {
+        "added": len(to_add),
+        "removed": len(to_remove),
+        "removals_skipped": removals_skipped,
+        "total_fetched": len(fetched_tickers),
+    }
 
 
 def upload_manual_tickers(

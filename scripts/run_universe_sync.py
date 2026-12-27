@@ -7,6 +7,7 @@ Usage:
     python scripts/run_universe_sync.py --include-russell1000
     python scripts/run_universe_sync.py --manual --triggered-by aitmai
     python scripts/run_universe_sync.py --apply-liquidity-filter --min-avg-dollar-volume 500000
+    python scripts/run_universe_sync.py --manual --allow-large-removal   # only after checking the list is right
 """
 
 import argparse
@@ -35,6 +36,7 @@ def main() -> int:
     parser.add_argument("--triggered-by", default=None)
     parser.add_argument("--apply-liquidity-filter", action="store_true", help="Also recompute avg_dollar_volume and deactivate illiquid tickers")
     parser.add_argument("--min-avg-dollar-volume", type=float, default=1_000_000)
+    parser.add_argument("--allow-large-removal", action="store_true", help="Apply the sync even if it deactivates an unusually large share of the universe")
     args = parser.parse_args()
 
     run_type = "manual" if args.manual else "cron"
@@ -48,9 +50,14 @@ def main() -> int:
                 include_russell1000=args.include_russell1000,
                 run_type=run_type,
                 triggered_by=args.triggered_by,
+                allow_large_removal=args.allow_large_removal,
             )
             print(f"Universe sync: +{result['added']} / -{result['removed']} (fetched {result['total_fetched']} tickers)")
             job.note(f"added={result['added']} removed={result['removed']} fetched={result['total_fetched']}")
+            if result["removals_skipped"]:
+                msg = f"Russell 1000 list was empty; possible removals skipped: {result['removals_skipped']}"
+                print(f"WARNING: {msg}", file=sys.stderr)
+                job.note(msg)
 
             if args.apply_liquidity_filter:
                 liq = apply_liquidity_filters(conn, min_avg_dollar_volume=args.min_avg_dollar_volume)

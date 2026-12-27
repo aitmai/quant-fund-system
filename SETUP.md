@@ -106,6 +106,17 @@ python scripts/upload_manual_tickers.py --file my_tickers.csv --triggered-by ait
 ```
 (CSV needs a `ticker` column; `company_name`, `sector`, `exchange` optional.)
 
+The sync stops before changing the universe, and the run fails, if the S&P
+500 list comes back empty or if it would deactivate more than 5% of the active
+index tickers (or more than 5 tickers, whichever is greater). Check the log,
+then rerun. If the large change is genuine, add `--allow-large-removal`, which
+lifts only the size limit. An empty Russell 1000 list skips removals but still
+applies S&P 500 additions and updates.
+
+If you do load the Russell 1000, keep passing `--include-russell1000`. The
+scheduled sync only fetches the S&P 500, so it would see every other Russell
+name as a removal and stop.
+
 ### 4. Kick off the backfill
 
 ```bash
