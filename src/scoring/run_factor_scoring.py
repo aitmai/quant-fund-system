@@ -29,7 +29,7 @@ from datetime import date
 from typing import Dict
 
 from . import data_fetch
-from .momentum_lowvol import compute_momentum_and_lowvol
+from .momentum_lowvol import MAX_PRICE_AGE_DAYS, compute_momentum_and_lowvol, find_stale_tickers
 from .quality_value import QUALITY_SUB_METRICS, VALUE_SUB_METRICS, compute_quality_value_raw
 from .zscore import average_available_zscores, sector_zscore
 
@@ -51,7 +51,10 @@ def run(conn, job=None, score_date=None) -> dict:
     price_panel = data_fetch.fetch_price_panel(conn, as_of=score_date)
     fundamentals_panel = data_fetch.fetch_latest_fundamentals(conn, as_of=score_date)
 
-    momentum_raw, lowvol_raw, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(price_panel)
+    momentum_raw, lowvol_raw, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(price_panel, score_date)
+    # price_history also holds inactive names (e.g. removed from the index);
+    # those are expected to be old, so only active ones are worth reporting.
+    stale_tickers = sorted(find_stale_tickers(price_panel, score_date) & set(sector_map))
     quality_sub_raw, value_sub_raw = compute_quality_value_raw(fundamentals_panel)
 
     momentum_z = sector_zscore(momentum_raw, sector_map)
@@ -85,6 +88,7 @@ def run(conn, job=None, score_date=None) -> dict:
         total_active, momentum_z, lowvol_z, quality_z, value_z,
         momentum_skipped, lowvol_skipped,
     )
+    summary["stale_prices"] = stale_tickers
     _print_diagnostics(summary)
     if job:
         job.note(
@@ -92,7 +96,8 @@ def run(conn, job=None, score_date=None) -> dict:
             f"momentum={summary['momentum']['populated']}/{total_active}, "
             f"lowvol={summary['lowvol']['populated']}/{total_active}, "
             f"quality={summary['quality']['populated']}/{total_active}, "
-            f"value={summary['value']['populated']}/{total_active}"
+            f"value={summary['value']['populated']}/{total_active}, "
+            f"stale_prices={len(stale_tickers)}"
         )
     return summary
 
@@ -148,3 +153,9 @@ def _print_diagnostics(summary: dict):
         s = summary[factor]
         extra = f" ({s['insufficient_history']} due to insufficient price history)" if "insufficient_history" in s else ""
         print(f"  {factor}: {s['populated']}/{total} scored, {s['missing']}/{total} missing{extra}")
+    if summary["stale_prices"]:
+        print(
+            f"  stale prices: {len(summary['stale_prices'])} active tickers have no price in the "
+            f"{MAX_PRICE_AGE_DAYS} days before scoring, so momentum/lowvol are NULL: "
+            f"{', '.join(summary['stale_prices'])}"
+        )
