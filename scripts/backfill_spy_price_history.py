@@ -74,11 +74,12 @@ def backfill_spy_prices(conn, years: float) -> int:
         with conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close, close_as_traded)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE)
                 ON CONFLICT (ticker, date) DO UPDATE SET
                     open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-                    close = EXCLUDED.close, volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close
+                    close = EXCLUDED.close, volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close,
+                    close_as_traded = TRUE
                 """,
                 [(b.ticker, b.date, b.open, b.high, b.low, b.close, b.volume, b.adj_close) for b in bars],
             )

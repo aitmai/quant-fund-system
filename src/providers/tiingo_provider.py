@@ -14,7 +14,7 @@ from typing import List, Optional
 
 import requests
 
-from .price_provider_base import PriceBar, PriceProvider, PriceProviderError
+from .price_provider_base import PriceBar, PriceProvider, PriceProviderError, share_split_ratio
 
 TIINGO_BASE_URL = "https://api.tiingo.com/tiingo/daily"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -67,6 +67,8 @@ class TiingoProvider(PriceProvider):
         except ValueError as exc:
             raise PriceProviderError(f"Tiingo returned non-JSON for {ticker}: {exc}", retryable=True)
 
+        # Tiingo's close and volume are already as traded; only its adj*
+        # fields are adjusted. Nothing to convert.
         bars = []
         for row in rows:
             try:
@@ -80,9 +82,10 @@ class TiingoProvider(PriceProvider):
                         close=row.get("close"),
                         adj_close=row.get("adjClose"),
                         volume=row.get("volume"),
+                        split_ratio=share_split_ratio(row.get("splitFactor")),
                     )
                 )
-            except (KeyError, ValueError) as exc:
+            except (KeyError, ValueError, TypeError) as exc:
                 # Skip one malformed row rather than failing the whole ticker.
                 continue
 

@@ -28,7 +28,7 @@ import time
 from datetime import date, timedelta
 
 from . import budget
-from ..providers.price_provider_base import PriceProviderError
+from ..providers.price_provider_base import PriceProviderError, PricesNotReadyError
 from ..providers.sec_edgar_provider import SECEdgarProvider
 
 MAX_RETRY_COUNT = 3
@@ -140,6 +140,21 @@ def mark_failure(conn, ticker: str, retry_count: int):
             )
 
 
+def mark_waiting(conn, ticker: str):
+    """Sends the ticker to the back of the queue: not a success, so it is
+    asked for again, and not a failure either."""
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ingestion_state
+                SET fetch_status = 'pending', retry_count = 0, last_attempt_at = NOW()
+                WHERE ticker = %s AND data_type = 'fundamentals'
+                """,
+                (ticker,),
+            )
+
+
 def run(conn, job=None) -> dict:
     seed_new_tickers(conn)
 
@@ -171,6 +186,7 @@ def run(conn, job=None) -> dict:
     succeeded = 0
     failed = 0
     skipped_no_cik = 0
+    waiting_for_prices = 0
     consecutive_failures = 0
     stopped_early_reason = ""
     cfg = budget.get_config(conn, "fundamentals")
@@ -198,6 +214,12 @@ def run(conn, job=None) -> dict:
             budget.record_usage(conn, "fundamentals", calls=cfg["calls_per_ticker"])
             succeeded += 1
             consecutive_failures = 0
+        except PricesNotReadyError as exc:
+            print(f"INFO: {exc}", file=sys.stderr)
+            mark_waiting(conn, ticker)
+            budget.record_usage(conn, "fundamentals", calls=cfg["calls_per_ticker"])
+            waiting_for_prices += 1
+            consecutive_failures = 0
         except PriceProviderError as exc:
             print(f"ERROR: fundamentals fetch failed for {ticker}: {exc}", file=sys.stderr)
             mark_failure(conn, ticker, retry_count)
@@ -222,13 +244,14 @@ def run(conn, job=None) -> dict:
         "succeeded": succeeded,
         "failed": failed,
         "skipped_no_cik": skipped_no_cik,
+        "waiting_for_prices": waiting_for_prices,
         "skipped_reason": "",
         "stopped_early_reason": stopped_early_reason,
     }
     if job:
         job.note(
             f"processed={summary['processed']} succeeded={succeeded} "
-            f"failed={failed} skipped_no_cik={skipped_no_cik}"
+            f"failed={failed} skipped_no_cik={skipped_no_cik} waiting_for_prices={waiting_for_prices}"
         )
         if stopped_early_reason:
             job.note(f"stopped_early: {stopped_early_reason}")

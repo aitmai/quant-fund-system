@@ -17,6 +17,7 @@ end to end.
 | `migrations/001_initial_schema.sql` | Every table from DESIGN.md §6, run once against Supabase |
 | `migrations/002_phase1_ingestion.sql` | Phase 1 additions: provider selection, per-ticker provider audit, daily usage ledger |
 | `migrations/003_sec_edgar_fundamentals.sql` | `universe.cik` column (for EDGAR lookups) + updated fundamentals budget config for the EDGAR provider swap |
+| `migrations/007_as_traded_prices_and_splits.sql` | `stock_splits`, and a marker for price rows known to be as traded |
 | `scripts/test_connection.py` | Phase 0 milestone script — proves DB connectivity |
 | `scripts/run_universe_sync.py` | Phase 1: index constituent diffing (S&P 500 / Russell 1000) → `universe` |
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
@@ -99,6 +100,79 @@ substituted as the stability component — a genuine proxy, not the same
 metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
+
+## Prices and splits
+
+`price_history.close` is the price the stock traded at that day, whichever
+provider it came from. Yahoo's prices arrive split-adjusted and are converted
+back. Use `close` for market cap and dollar volume, and `adj_close` for returns.
+
+Market cap = as-traded close x shares, where the SEC share count is first
+adjusted for any split between the price date and its filing date.
+
+### Upgrading an existing database
+
+Nothing records whether the rows already in `price_history` are split-adjusted,
+so they can't be used for market cap and must be downloaded again. Until a
+ticker's prices are, its stored fundamentals are left as they are.
+
+1. Disable the scheduled workflows and copy the tables that will change:
+
+   ```sql
+   CREATE SCHEMA pre007;
+   CREATE TABLE pre007.price_history AS TABLE price_history;
+   CREATE TABLE pre007.fundamentals AS TABLE fundamentals;
+   CREATE TABLE pre007.ingestion_state AS TABLE ingestion_state;
+   CREATE TABLE pre007.factor_scores AS TABLE factor_scores;
+   ```
+
+2. Run migration 007 (again, if it stops with a lock timeout), **then** deploy the code. The new code doesn't work
+   without the new column.
+3. Download all prices again. This **overwrites** stored prices, from the oldest
+   stored row onwards:
+
+   ```sql
+   UPDATE ingestion_state SET last_fetched_date = NULL, fetch_status = 'pending', retry_count = 0
+   WHERE data_type = 'price';
+   ```
+
+   Run `scripts/run_ingestion_cron.py --only price` until the query below returns
+   nothing. `ingestion_config.daily_budget` limits how many tickers one day can
+   do, and so do the providers' own rate limits. For SPY, run
+   `scripts/backfill_spy_price_history.py`, with enough `--years` to reach its
+   oldest row.
+
+   ```sql
+   SELECT ticker, count(*), min(date), max(date)
+   FROM price_history JOIN universe USING (ticker)
+   WHERE close_as_traded IS NULL AND (is_active OR ticker = 'SPY')
+   GROUP BY ticker;
+   ```
+
+   A few leftover days that a provider no longer has are harmless. But if a
+   report date has only old prices within a week before it, none of that ticker's
+   fundamentals are updated any more, until those rows are downloaded or removed.
+4. Recalculate fundamentals. The reset is needed because they are otherwise only
+   refreshed every 80 days:
+
+   ```sql
+   UPDATE ingestion_state SET last_fetched_date = NULL, fetch_status = 'pending', retry_count = 0
+   WHERE data_type = 'fundamentals';
+   ```
+
+   Run `scripts/run_ingestion_cron.py --only fundamentals` until it has done every
+   ticker. `waiting_for_prices` in its summary should be 0.
+5. Run `DELETE FROM factor_scores;` and then `scripts/backfill_factor_scores.py`,
+   which skips dates that already have scores. It recreates one score a week, for
+   the last 3 years unless `--years` says otherwise; the daily scores stay in
+   `pre007`. Retrain, and enable the workflows.
+
+**Rolling back.** The migration only adds a column and a table, so they can stay.
+Before step 3, reverting the code is enough. After it, the old code would read
+as-traded prices as split-adjusted ones, so also restore the four tables from
+`pre007`. Without restoring, at least run
+`UPDATE price_history SET close_as_traded = NULL;`, because the old code
+overwrites rows without clearing that marker.
 
 ## Build sequence
 

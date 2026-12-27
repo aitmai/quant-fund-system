@@ -43,7 +43,14 @@ from typing import Dict, List, Optional
 
 import requests
 
-from .price_provider_base import FundamentalsRow, PriceProviderError
+from .price_provider_base import FundamentalsRow, PriceProviderError, PricesNotReadyError
+from .share_counts import (
+    ShareCount,
+    collect_share_counts,
+    first_filed_dates,
+    select_share_count,
+    shares_on_price_basis,
+)
 
 EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/companyfacts"
 REQUEST_TIMEOUT_SECONDS = 30
@@ -220,6 +227,17 @@ class SECEdgarProvider:
         # used downstream (point-in-time factor scoring, DESIGN.md §8.2).
         report_dates = sorted(net_income_by_period.keys()) or sorted(equity_by_period.keys())
 
+        # The dicts above only feed the diagnostics below. Market cap uses the
+        # full list, which keeps each count's filing date: without it there is
+        # no telling which splits a count includes, or if it was public yet.
+        share_counts = [
+            collect_share_counts(us_gaap, _SHARES_OUTSTANDING_TAGS),
+            collect_share_counts(dei, _SHARES_OUTSTANDING_DEI_TAGS),
+        ]
+        if not any(share_counts):
+            share_counts = [collect_share_counts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)]
+        published = first_filed_dates(us_gaap, _NET_INCOME_TAGS) or first_filed_dates(us_gaap, _EQUITY_TAGS)
+
         # Prefetch this ticker's ENTIRE price history in ONE query, not one
         # per XBRL period — companies with 60-100+ quarters of filing
         # history were previously triggering that many separate round trips
@@ -237,7 +255,7 @@ class SECEdgarProvider:
         # warning couldn't resolve on its own; tracked precisely here so
         # one run gives a definitive answer instead of two guesses.
         market_cap_failure_reasons = {
-            "no_shares_this_period": 0, "no_price_data": 0, "db_error": 0,
+            "no_shares_this_period": 0, "no_price_data": 0, "old_price": 0, "db_error": 0,
             "conn_not_provided": 0, "ok": 0,
         }
         # Market cap succeeding doesn't mean ev_ebitda/fcf_yield succeed —
@@ -269,7 +287,7 @@ class SECEdgarProvider:
             op_cash_flow = _nearest(operating_cash_flow_by_period, report_date_str)
             capex = _nearest(capex_by_period, report_date_str)
             eps = _nearest(eps_by_period, report_date_str)
-            shares = _nearest_shares(shares_by_period, report_date_str)
+            shares = select_share_count(share_counts, report_date_str, published.get(report_date_str))
 
             roe = _safe_divide(net_income, equity)
             debt_equity = _safe_divide(liabilities, equity)  # broad definition: total liabilities / equity
@@ -353,6 +371,16 @@ class SECEdgarProvider:
         )
         _warn_if_ev_ebitda_mostly_failed(ticker, ev_ebitda_failure_reasons, len(results))
         _warn_if_fcf_yield_mostly_failed(ticker, fcf_yield_failure_reasons, len(results))
+
+        # In both cases these rows would replace good stored ratios with NULL.
+        if conn is not None and price_index is None:
+            raise PriceProviderError(f"Could not read the stored prices of {ticker}", retryable=True)
+        if market_cap_failure_reasons["old_price"]:
+            raise PricesNotReadyError(
+                f"{ticker}: {market_cap_failure_reasons['old_price']} periods only have prices stored before "
+                f"migration 007. Keeping the stored fundamentals until its prices are downloaded again "
+                f'(README, "Prices and splits").'
+            )
         return results
 
 
@@ -410,37 +438,6 @@ def _nearest(by_period: Dict[str, float], target_date_str: str) -> Optional[floa
     return by_period[max(candidates)]
 
 
-def _nearest_shares(by_period: Dict[str, float], target_date_str: str, max_days_tolerance: int = 45) -> Optional[float]:
-    """Shares-outstanding specifically needs a DIFFERENT search direction
-    than _nearest(): cover-page disclosures (dei:EntityCommonStockSharesOutstanding)
-    are dated shortly AFTER the fiscal period end (confirmed against a live
-    AAPL response: shares dated 2009-10-16 for a period ending 2009-09-26),
-    not at/before it like true balance-sheet facts. _nearest()'s at-or-before
-    logic systematically finds nothing for any company relying on this tag
-    (confirmed real case: CVNA) — this searches both directions instead,
-    picking whichever date is closest in absolute terms, within a tolerance
-    window (share counts don't meaningfully change day-to-day, so a nearby
-    date either direction is a reasonable stand-in)."""
-    if not by_period:
-        return None
-    if target_date_str in by_period:
-        return by_period[target_date_str]
-    try:
-        target = date.fromisoformat(target_date_str[:10])
-    except ValueError:
-        return None
-    best_date_str, best_diff = None, None
-    for d in by_period:
-        try:
-            d_date = date.fromisoformat(d[:10])
-        except ValueError:
-            continue
-        diff = abs((d_date - target).days)
-        if diff <= max_days_tolerance and (best_diff is None or diff < best_diff):
-            best_diff, best_date_str = diff, d
-    return by_period[best_date_str] if best_date_str is not None else None
-
-
 def _safe_divide(numerator, denominator):
     if numerator is None or denominator in (None, 0):
         return None
@@ -458,34 +455,43 @@ def _trailing_eps_stdev(eps_history: list, up_to_date_str: str) -> Optional[floa
 
 
 def _fetch_price_index(conn, ticker: str):
-    """ONE query for this ticker's entire price history, sorted ascending —
-    replaces what used to be a separate query per XBRL period (60-100+
-    round trips for companies with long filing histories). Returns
-    (dates, closes) as parallel lists for bisect lookup, or None if the
-    query itself raised (a real DB error, kept distinct from "no rows")."""
+    """This ticker's entire price history and splits in two queries, sorted
+    ascending — replaces what used to be a separate query per XBRL period
+    (60-100+ round trips for companies with long filing histories). Returns
+    (dates, closes, splits) for bisect lookup, or None if a query itself
+    raised (a real DB error, kept distinct from "no rows").
+
+    A close is None if the row was stored before migration 007: it may or may
+    not be split-adjusted, so it can't be used."""
     try:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
-                    SELECT date, close FROM price_history
+                    SELECT date, CASE WHEN close_as_traded THEN close END FROM price_history
                     WHERE ticker = %s AND close IS NOT NULL
                     ORDER BY date ASC
                     """,
                     (ticker,),
                 )
                 rows = cur.fetchall()
+                cur.execute(
+                    "SELECT ex_date, ratio FROM stock_splits WHERE ticker = %s ORDER BY ex_date ASC",
+                    (ticker,),
+                )
+                splits = [(d.isoformat(), float(ratio)) for d, ratio in cur.fetchall()]
     except Exception as exc:
         print(f"ERROR: price_history prefetch failed for {ticker}: {exc}", file=sys.stderr)
         return None
     dates = [d.isoformat() for d, _ in rows]
-    closes = [float(c) for _, c in rows]
-    return dates, closes
+    closes = [float(c) if c is not None else None for _, c in rows]
+    return dates, closes, splits
 
 
-def _lookup_market_cap(price_index, report_date_str: str, shares_outstanding: Optional[float]):
+def _lookup_market_cap(price_index, report_date_str: str, share_count: Optional[ShareCount]):
     """In-memory nearest-at-or-before lookup against the prefetched price
-    index — O(log n) via bisect instead of a database round trip.
+    index — O(log n) via bisect instead of a database round trip. The share
+    count is put on the price's split basis before multiplying.
 
     Returns (market_cap, reason). `reason` is one of:
       - "ok"                    market cap computed successfully
@@ -497,21 +503,29 @@ def _lookup_market_cap(price_index, report_date_str: str, shares_outstanding: Op
                                  has no row at or before this date for this
                                  ticker (common mid-backfill, or if the
                                  report date predates the backfill window)
+      - "old_price"             the only prices near this date were stored
+                                 before migration 007
       - "db_error"              the prefetch query raised — see the printed
                                  exception, since silently swallowing this
                                  would turn a real bug into "no data"
     """
-    if not shares_outstanding:
+    if share_count is None or not share_count.shares:
         return None, "no_shares_this_period"
     if price_index is None:
         return None, "db_error"
-    dates, closes = price_index
+    dates, closes, splits = price_index
     if not dates:
         return None, "no_price_data"
     idx = bisect.bisect_right(dates, report_date_str) - 1
     if idx < 0:
         return None, "no_price_data"
-    return closes[idx] * shares_outstanding, "ok"
+    # A single day the new download didn't cover: use the close before it.
+    newest = date.fromisoformat(dates[idx])
+    while closes[idx] is None:
+        idx -= 1
+        if idx < 0 or (newest - date.fromisoformat(dates[idx])).days > 7:
+            return None, "old_price"
+    return closes[idx] * shares_on_price_basis(share_count, dates[idx], splits), "ok"
 
 
 def _warn_if_ev_ebitda_mostly_failed(ticker: str, reasons: dict, total_periods: int):
