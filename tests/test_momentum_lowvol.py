@@ -66,6 +66,40 @@ class TestMomentumAndLowVol(unittest.TestCase):
         self.assertNotIn("ZERO", momentum)
         self.assertIn("ZERO", momentum_skipped)
 
+    def test_zero_price_in_lowvol_window_is_skipped(self):
+        prices = [100.0] * LOWVOL_MIN_ROWS
+        prices[-3] = 0.0
+        panel = _price_panel("ZERO_LOWVOL", prices)
+
+        momentum, lowvol, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(panel)
+
+        self.assertNotIn("ZERO_LOWVOL", lowvol)
+        self.assertIn("ZERO_LOWVOL", lowvol_skipped)
+
+    def test_nonfinite_prices_in_lowvol_window_are_skipped(self):
+        import math
+
+        prices = [100.0] * LOWVOL_MIN_ROWS
+        prices[-2] = math.inf
+        panel = _price_panel("INF_LOWVOL", prices)
+
+        momentum, lowvol, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(panel)
+
+        self.assertNotIn("INF_LOWVOL", lowvol)
+        self.assertIn("INF_LOWVOL", lowvol_skipped)
+
+    def test_nonfinite_momentum_anchor_is_skipped(self):
+        import math
+
+        prices = [100.0] * MOMENTUM_MIN_ROWS
+        prices[-22] = math.inf
+        panel = _price_panel("INF_MOMENTUM", prices)
+
+        momentum, lowvol, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(panel)
+
+        self.assertNotIn("INF_MOMENTUM", momentum)
+        self.assertIn("INF_MOMENTUM", momentum_skipped)
+
     def test_empty_panel_returns_empty_results(self):
         momentum, lowvol, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(pd.DataFrame())
         self.assertEqual(momentum, {})
