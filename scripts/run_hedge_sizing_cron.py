@@ -11,10 +11,14 @@ KNOWN v1 SCOPE LIMITATIONS (decided 2026-07-15, revisit as noted):
 1. Target dollar allocation uses HEDGE_SLEEVE_NAV_PLACEHOLDER (.env) x
    10%, NOT real portfolio NAV — fund_metadata/portfolio_snapshots don't
    exist until Phase 7 (Trade Tracking & Positions). Replace this
-   sizing input once Phase 7 provides real NAV.
+   sizing input once Phase 7 provides real NAV. The stock being protected
+   is likewise the PLANNED 90%, not what is actually held, so the hedge is
+   too large while the long sleeve is still being bought.
 
-2. The hedge sleeve's target allocation is a FIXED 10% of NAV, not
-   dynamically scaled by the vol signals. DESIGN.md's "Sizing/timing
+2. The hedge sleeve's budget is a FIXED 10% of NAV. It is a ceiling: puts
+   are also capped at the stock they protect (src/hedge/sizing.py), so most
+   of it normally stays in cash. Neither limit is dynamically scaled by
+   the vol signals. DESIGN.md's "Sizing/timing
    scale continuously rather than jumping in discrete steps" describes
    an intent, not a specified formula — no combination rule for implied-
    vs-realized spread + term structure + GARCH forecast into a sizing
@@ -52,7 +56,7 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
-from src.hedge.sizing import contracts_for_target_allocation
+from src.hedge.sizing import STANDARD_EQUITY_OPTION_MULTIPLIER, size_put_hedge
 from src.hedge.spy_data import fetch_spy_price_series
 from src.hedge.volatility import daily_returns_pct, garch_forecast_annualized, realized_volatility_annualized
 from src.providers.options_provider import OptionsProviderError, select_spy_hedge_put
@@ -65,9 +69,18 @@ from src.providers.vix_futures_provider import (
 HEDGE_SLEEVE_PCT = 0.10  # DESIGN.md §2/§3: fixed 10% of the dual-sleeve split
 
 
+def _nav_placeholder() -> float:
+    return float(os.environ.get("HEDGE_SLEEVE_NAV_PLACEHOLDER", "1000000"))
+
+
 def target_dollar_allocation() -> float:
-    nav_placeholder = float(os.environ.get("HEDGE_SLEEVE_NAV_PLACEHOLDER", "1000000"))
-    return nav_placeholder * HEDGE_SLEEVE_PCT
+    """The most the sleeve may spend on puts, not an amount it must spend."""
+    return _nav_placeholder() * HEDGE_SLEEVE_PCT
+
+
+def long_sleeve_value() -> float:
+    """The planned stock value the puts protect (the other 90% of NAV)."""
+    return _nav_placeholder() * (1 - HEDGE_SLEEVE_PCT)
 
 
 def run(conn, as_of=None) -> dict:
@@ -83,10 +96,16 @@ def run(conn, as_of=None) -> dict:
     garch_forecast = garch_forecast_annualized(spy_returns)
 
     target_dollars = target_dollar_allocation()
-    contracts = contracts_for_target_allocation(target_dollars, premium=selected_put.premium)
+    contracts = size_put_hedge(
+        budget=target_dollars,
+        premium=selected_put.premium,
+        equity_value=long_sleeve_value(),
+        underlying_price=selected_put.underlying_price,
+    )
     if contracts is None:
         contracts = 0
-    actual_dollar_amount = contracts * 100 * selected_put.premium
+    shares_covered = contracts * STANDARD_EQUITY_OPTION_MULTIPLIER
+    actual_dollar_amount = shares_covered * selected_put.premium
 
     hedge_action = "rolled_and_sized" if rolled else "sized"
 
@@ -142,6 +161,8 @@ def run(conn, as_of=None) -> dict:
         "target_dollars": target_dollars,
         "contracts_held": contracts,
         "hedge_dollar_amount": actual_dollar_amount,
+        "stock_covered": shares_covered * selected_put.underlying_price,
+        "hedge_delta_dollars": shares_covered * selected_put.delta * selected_put.underlying_price,
     }
 
 
@@ -154,7 +175,11 @@ def main() -> int:
     try:
         with JobRun(conn, stage="hedge_sizing", run_type="manual", triggered_by=args.triggered_by) as job:
             summary = run(conn)
-            job.note(f"contracts_held={summary['contracts_held']} vix_rolled={summary['vix_rolled']}")
+            job.note(
+                f"contracts_held={summary['contracts_held']} vix_rolled={summary['vix_rolled']} "
+                f"stock_covered=${summary['stock_covered']:,.0f} "
+                f"hedge_delta=${summary['hedge_delta_dollars']:,.0f}"
+            )
         print(summary)
         return 0
     except (OptionsProviderError, VixFuturesProviderError) as exc:

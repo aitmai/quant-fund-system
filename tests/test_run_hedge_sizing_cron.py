@@ -63,8 +63,12 @@ class TestRun(unittest.TestCase):
 
         summary = run_hedge_sizing_cron.run(mock_conn, as_of=date(2026, 7, 14))
 
-        # 10% of 1,000,000 = 100,000 target; floor(100000 / (100 * 6.36)) = 157
-        self.assertEqual(summary["contracts_held"], 157)
+        # The $100,000 budget buys 157 puts, but 11 already cover the $900,000
+        # of stock: floor(900000 / (100 * 751.83)) = 11
+        self.assertEqual(summary["contracts_held"], 11)
+        self.assertAlmostEqual(summary["hedge_dollar_amount"], 11 * 100 * 6.36)
+        self.assertAlmostEqual(summary["stock_covered"], 11 * 100 * 751.83)
+        self.assertAlmostEqual(summary["hedge_delta_dollars"], -0.30 * 11 * 100 * 751.83)
         self.assertAlmostEqual(summary["target_dollars"], 100_000.0)
         self.assertFalse(summary["vix_rolled"])
         self.assertEqual(summary["term_structure_signal"], "contango")
@@ -76,6 +80,7 @@ class TestRun(unittest.TestCase):
         # implied_vol param must be the put's IV, not delta (regression
         # guard for a real bug caught during development).
         self.assertAlmostEqual(params[4], 0.1476)
+        self.assertEqual(params[-1], 11)  # contracts_held as stored
 
     @patch("run_hedge_sizing_cron.garch_forecast_annualized")
     @patch("run_hedge_sizing_cron.realized_volatility_annualized")

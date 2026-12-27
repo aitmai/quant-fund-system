@@ -1,6 +1,6 @@
 import unittest
 
-from src.hedge.black_scholes import PutQuote, nearest_to_target_delta, put_delta
+from src.hedge.black_scholes import PutQuote, nearest_to_target_delta, put_delta, put_price
 
 
 class TestPutDelta(unittest.TestCase):
@@ -83,6 +83,25 @@ class TestPutQuoteMidPremium(unittest.TestCase):
     def test_mid_premium_none_when_bid_or_ask_missing(self):
         self.assertIsNone(PutQuote(strike=470, days_to_expiration=35, implied_vol=0.18, bid=None, ask=5.4).mid_premium)
         self.assertIsNone(PutQuote(strike=470, days_to_expiration=35, implied_vol=0.18, bid=5.0, ask=0).mid_premium)
+
+
+class TestPutPrice(unittest.TestCase):
+    def test_textbook_value(self):
+        # Hull's standard example: S=42, K=40, r=10%, vol=20%, T=0.5 -> 0.81
+        self.assertAlmostEqual(put_price(42, 40, 0.5, 0.20, 0.10), 0.81, places=2)
+
+    def test_close_to_a_real_quote(self):
+        # SPY 736 put on 2026-07-14: 30 DTE, 14.76% IV, quoted mid $6.36
+        self.assertAlmostEqual(put_price(751.83, 736.0, 30 / 365, 0.1476), 6.36, delta=0.25)
+
+    def test_intrinsic_value_at_expiration(self):
+        self.assertEqual(put_price(90, 100, 0, 0.2), 10)
+        self.assertEqual(put_price(110, 100, 0, 0.2), 0)
+
+    def test_degenerate_inputs_return_none(self):
+        self.assertIsNone(put_price(0, 100, 0.1, 0.2))
+        self.assertIsNone(put_price(100, 100, -0.1, 0.2))
+        self.assertIsNone(put_price(100, 100, 0.1, 0))
 
 
 if __name__ == "__main__":

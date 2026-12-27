@@ -42,6 +42,25 @@ def put_delta(
     return _norm_cdf(d1) - 1.0
 
 
+def put_price(
+    underlying_price: float,
+    strike: float,
+    time_to_expiration_years: float,
+    implied_vol: float,
+    risk_free_rate: float = 0.0,
+) -> Optional[float]:
+    """Standard Black-Scholes European put price. Intrinsic value at
+    expiration; None for degenerate inputs, same convention as put_delta."""
+    S, K, T, sigma, r = underlying_price, strike, time_to_expiration_years, implied_vol, risk_free_rate
+    if S <= 0 or K <= 0 or T < 0 or sigma <= 0:
+        return None
+    if T == 0:
+        return max(K - S, 0.0)
+    d1 = (math.log(S / K) + (r + 0.5 * sigma**2) * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    return K * math.exp(-r * T) * _norm_cdf(-d2) - S * _norm_cdf(-d1)
+
+
 def _norm_cdf(x: float) -> float:
     """Standard normal CDF via the error function — avoids adding scipy
     as a dependency just for this one call (numpy/scipy are already

@@ -1,6 +1,6 @@
 import unittest
 
-from src.hedge.sizing import contracts_for_target_allocation
+from src.hedge.sizing import contracts_for_target_allocation, contracts_to_cover, size_put_hedge
 
 
 class TestContractsForTargetAllocation(unittest.TestCase):
@@ -32,6 +32,34 @@ class TestContractsForTargetAllocation(unittest.TestCase):
             target_dollar_allocation=10_000, premium=5.20, contract_multiplier=10,
         )
         self.assertEqual(contracts, 192)  # 10_000 / (10 * 5.20) = 192.3 -> 192
+
+
+class TestContractsToCover(unittest.TestCase):
+    def test_rounds_down_so_the_stock_is_never_over_covered(self):
+        # $900,000 / (100 shares * $751.83) = 11.97 -> 11
+        self.assertEqual(contracts_to_cover(900_000, 751.83), 11)
+
+    def test_no_stock_needs_no_puts(self):
+        self.assertEqual(contracts_to_cover(0, 751.83), 0)
+
+    def test_unusable_inputs_return_none_not_zero(self):
+        self.assertIsNone(contracts_to_cover(900_000, 0))
+        self.assertIsNone(contracts_to_cover(900_000, None))
+        self.assertIsNone(contracts_to_cover(None, 751.83))
+        self.assertIsNone(contracts_to_cover(-1, 751.83))
+
+
+class TestSizePutHedge(unittest.TestCase):
+    def test_cover_limit_binds_when_the_budget_is_large(self):
+        self.assertEqual(size_put_hedge(100_000, 6.36, 900_000, 751.83), 11)
+
+    def test_budget_limit_binds_when_puts_are_expensive(self):
+        # $5,000 / (100 * $20) = 2, fewer than the 11 that would cover the stock
+        self.assertEqual(size_put_hedge(5_000, 20.0, 900_000, 751.83), 2)
+
+    def test_either_limit_missing_returns_none(self):
+        self.assertIsNone(size_put_hedge(100_000, None, 900_000, 751.83))
+        self.assertIsNone(size_put_hedge(100_000, 6.36, 900_000, None))
 
 
 if __name__ == "__main__":
