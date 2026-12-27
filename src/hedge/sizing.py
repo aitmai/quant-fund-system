@@ -4,8 +4,14 @@ Hedge sleeve contract sizing — Phase 9, DESIGN.md §3 fix #7:
 allocation / (contract_multiplier x premium)) — accepts rounding rather
 than assuming fractional/continuous dollar positions."
 
-Pure function, no I/O — options-chain fetching and target-dollar
-computation (10% of NAV, per the dual-sleeve split) live elsewhere.
+That formula limits what the puts COST, not how much stock they cover. A
+~30-delta put costs about 1% of the shares it covers, so spending 10% of
+NAV on them covers roughly ten times the fund and turns the hedge into a
+large net short position. contracts_to_cover() adds the missing limit:
+never more puts than there is stock to protect.
+
+Pure functions, no I/O — options-chain fetching and the dollar inputs
+(the dual-sleeve split of NAV) live elsewhere.
 """
 
 import math
@@ -38,3 +44,32 @@ def contracts_for_target_allocation(
         return None
     cost_per_contract = contract_multiplier * premium
     return math.floor(target_dollar_allocation / cost_per_contract)
+
+
+def contracts_to_cover(
+    equity_value: float,
+    underlying_price: float,
+    contract_multiplier: int = STANDARD_EQUITY_OPTION_MULTIPLIER,
+) -> Optional[int]:
+    """floor(equity_value / (contract_multiplier * underlying_price)): the
+    most puts that can be held without covering more stock than exists.
+
+    Assumes the stock moves one-for-one with SPY (beta 1). Returns None for
+    unusable inputs, same convention as contracts_for_target_allocation."""
+    if underlying_price is None or underlying_price <= 0:
+        return None
+    if equity_value is None or equity_value < 0:
+        return None
+    return math.floor(equity_value / (contract_multiplier * underlying_price))
+
+
+def size_put_hedge(
+    budget: float, premium: float, equity_value: float, underlying_price: float
+) -> Optional[int]:
+    """Contracts to hold: as many as the budget buys, but never more than
+    cover the stock. None if either limit can't be computed."""
+    affordable = contracts_for_target_allocation(budget, premium)
+    cover = contracts_to_cover(equity_value, underlying_price)
+    if affordable is None or cover is None:
+        return None
+    return min(affordable, cover)
