@@ -76,9 +76,9 @@ _CIK_HEADER_CANDIDATES = ("cik",)  # SEC's Central Index Key — needed for EDGA
 
 
 def fetch_sp500_constituents() -> List[Dict]:
-    """Best-effort, like the other fetchers here: returns [] and logs a
-    warning rather than raising, so a Wikipedia layout change doesn't take
-    down the whole universe sync."""
+    """Returns [] and logs a warning on failure rather than raising, like
+    the other fetchers here. Callers must treat [] as "no data", not as an
+    empty index: sync_index_universe() aborts on it."""
     url = os.environ.get("SP500_WIKIPEDIA_URL", WIKIPEDIA_SP500_URL)
     try:
         resp = requests.get(url, headers=_WIKIPEDIA_HEADERS, timeout=REQUEST_TIMEOUT_SECONDS)

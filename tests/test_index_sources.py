@@ -1,4 +1,6 @@
+import io
 import unittest
+from contextlib import redirect_stderr
 from unittest.mock import MagicMock, patch
 
 import requests
@@ -234,6 +236,101 @@ class TestRussell1000IsharesSource(unittest.TestCase):
 
         called_url = mock_get.call_args[0][0]
         self.assertEqual(called_url, "https://example.com/custom-iwb.csv")
+
+
+def _ok(text):
+    response = MagicMock(text=text, status_code=200)
+    response.raise_for_status.return_value = None
+    return response
+
+
+@patch("src.universe.index_sources.requests.get")
+class TestUnusualDownloads(unittest.TestCase):
+    """sync_index_universe() relies on these returning [] for a failure and
+    never a partly wrong list."""
+
+    def _fetch_quietly(self, fetch):
+        with redirect_stderr(io.StringIO()) as stderr:
+            return fetch(), stderr.getvalue()
+
+    def test_wikipedia_request_has_a_timeout(self, mock_get):
+        mock_get.return_value = _ok(_fake_wikipedia_html(""))
+        self._fetch_quietly(index_sources.fetch_sp500_constituents)
+        self.assertEqual(mock_get.call_args.kwargs["timeout"], index_sources.REQUEST_TIMEOUT_SECONDS)
+
+    def test_ishares_request_has_a_timeout(self, mock_get):
+        mock_get.return_value = _ok(_fake_ishares_csv([]))
+        self._fetch_quietly(index_sources.fetch_russell1000_constituents)
+        self.assertEqual(mock_get.call_args.kwargs["timeout"], index_sources.REQUEST_TIMEOUT_SECONDS)
+
+    def test_wikipedia_address_can_be_overridden(self, mock_get):
+        mock_get.return_value = _ok(_fake_wikipedia_html(""))
+        with patch.dict("os.environ", {"SP500_WIKIPEDIA_URL": "https://example.com/list"}):
+            self._fetch_quietly(index_sources.fetch_sp500_constituents)
+        self.assertEqual(mock_get.call_args.args[0], "https://example.com/list")
+
+    def test_ishares_http_error_returns_an_empty_list(self, mock_get):
+        # A usable body, so the status code is the only sign of trouble.
+        mock_get.return_value = _ok(_fake_ishares_csv(["AAPL,Apple Inc,Tech,Equity,1,1,1,1,-,AAPL,NASDAQ"]))
+        mock_get.return_value.raise_for_status.side_effect = requests.HTTPError("503 Server Error")
+        self.assertEqual(self._fetch_quietly(index_sources.fetch_russell1000_constituents)[0], [])
+
+    def test_malformed_wikipedia_table_returns_an_empty_list(self, mock_get):
+        mock_get.return_value = _ok('<table id="constituents"></table>')
+        rows, warning = self._fetch_quietly(index_sources.fetch_sp500_constituents)
+        self.assertEqual(rows, [])
+        self.assertIn("could not parse", warning)
+
+    def test_wikipedia_table_with_no_rows_is_reported(self, mock_get):
+        mock_get.return_value = _ok(_fake_wikipedia_html(""))
+        rows, warning = self._fetch_quietly(index_sources.fetch_sp500_constituents)
+        self.assertEqual(rows, [])
+        self.assertIn("extracted zero rows", warning)
+
+    def test_row_with_a_blank_ticker_is_skipped(self, mock_get):
+        mock_get.return_value = _ok(_fake_wikipedia_html(
+            "<tr><td> </td><td>No Ticker Inc</td></tr><tr><td>AAPL</td><td>Apple Inc.</td></tr>"
+        ))
+        self.assertEqual([r["ticker"] for r in index_sources.fetch_sp500_constituents()], ["AAPL"])
+
+    def test_short_row_does_not_lose_the_rest_of_the_table(self, mock_get):
+        mock_get.return_value = _ok(
+            '<table id="constituents"><tr><th>Security</th><th>Symbol</th></tr>'
+            "<tr><td>Footnote</td></tr><tr><td>Apple Inc.</td><td>AAPL</td></tr></table>"
+        )
+        self.assertEqual([r["ticker"] for r in index_sources.fetch_sp500_constituents()], ["AAPL"])
+
+    def test_cik_that_is_not_a_number_is_left_blank(self, mock_get):
+        mock_get.return_value = _ok(_fake_wikipedia_html(
+            "<tr><td>AAPL</td><td>Apple Inc.</td><td>Tech</td><td>x</td><td>x</td><td>x</td><td>n/a</td></tr>"
+        ))
+        self.assertIsNone(index_sources.fetch_sp500_constituents()[0]["cik"])
+
+    def test_cash_and_blank_rows_are_skipped_without_an_asset_class(self, mock_get):
+        mock_get.return_value = _ok("Ticker,Name,Sector\nAAPL,Apple Inc,Tech\nCASH,Cash Component,\n-,Other,\n ,No Ticker,\n")
+        self.assertEqual([r["ticker"] for r in index_sources.fetch_russell1000_constituents()], ["AAPL"])
+
+    def test_ishares_request_looks_like_a_browser(self, mock_get):
+        mock_get.return_value = _ok(_fake_ishares_csv([]))
+        self._fetch_quietly(index_sources.fetch_russell1000_constituents)
+        self.assertIn("Mozilla", mock_get.call_args.kwargs["headers"]["User-Agent"])
+
+    def test_similar_column_name_is_not_mistaken_for_the_ticker(self, mock_get):
+        mock_get.return_value = _ok(
+            '<table id="constituents"><tr><th>Symbol notes</th><th>Symbol</th></tr>'
+            "<tr><td>see below</td><td>AAPL</td></tr></table>"
+        )
+        self.assertEqual([r["ticker"] for r in index_sources.fetch_sp500_constituents()], ["AAPL"])
+
+    def test_wikipedia_columns_can_be_in_any_order(self, mock_get):
+        mock_get.return_value = _ok(
+            '<table id="constituents"><tr><th>CIK</th><th>GICS Sector</th><th>Security</th><th>Symbol</th></tr>'
+            "<tr><td>320193</td><td>Tech</td><td>Apple Inc.</td><td>AAPL</td></tr></table>"
+        )
+        self.assertEqual(
+            index_sources.fetch_sp500_constituents(),
+            [{"ticker": "AAPL", "company_name": "Apple Inc.", "sector": "Tech", "cik": "0000320193"}],
+        )
 
 
 if __name__ == "__main__":
