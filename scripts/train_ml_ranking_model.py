@@ -29,12 +29,12 @@ other phase addenda):
     under 75%), but it does mean a ticker with genuinely no momentum
     history gets treated as "average momentum" rather than "unknown" —
     revisit if a specific policy becomes a stated requirement.
-  - No train/test split or holdout evaluation yet — this prints basic
-    in-sample sanity metrics (accuracy, positive rate) only, matching
-    Phase 3's own milestone bar ("model trains without error and
-    produces a ranked shortlist that passes a basic sanity check").
-    Real backtested evaluation belongs to Phase 10 (Backtest Engine),
-    which DESIGN.md deliberately places last.
+  - Evaluation is purged walk-forward (src/scoring/validation.py):
+    expanding-window folds with a 1-month embargo, scored on ranking
+    metrics (AUC, precision@decile vs the ~10% base rate, IC). This
+    replaces the old in-sample accuracy printout, which on a top-decile
+    label cannot beat the ~90% all-negative baseline in any meaningful
+    way. Full portfolio backtesting still belongs to Phase 10.
   - No multi-year survivorship-bias correction — same known limitation
     already documented in migrations/004_training_labels.sql, inherited
     here since this trains on that same labeled data.
@@ -57,14 +57,11 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import pandas as pd
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring.monthly_features import FEATURE_COLUMNS, build_monthly_dataset
+from src.scoring.validation import format_validation, make_pipeline, walk_forward_validate
 
 TRAINING_WINDOW_MONTHS = 36
 MODEL_TYPE = "logistic_regression"
@@ -99,11 +96,13 @@ def main():
             X = dataset[FEATURE_COLUMNS]
             y = dataset["outperform_label"]
 
-            pipeline = Pipeline([
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler()),
-                ("classifier", LogisticRegression(max_iter=1000)),
-            ])
+            # Honest out-of-sample estimate BEFORE fitting the shipped
+            # model on all data — same pipeline factory, purged folds.
+            validation = walk_forward_validate(dataset)
+            validation_summary = format_validation(validation)
+            print(f"  {validation_summary}")
+
+            pipeline = make_pipeline()
             pipeline.fit(X, y)
 
             train_accuracy = pipeline.score(X, y)
@@ -133,20 +132,20 @@ def main():
                             json.dumps(FEATURE_COLUMNS), json.dumps(coefficients), intercept, len(dataset),
                             dataset["month"].min(), dataset["month"].max(), model_blob,
                             "manual", job.run_id,
-                            f"train_accuracy={train_accuracy:.4f} positive_rate={positive_rate:.4f}",
+                            f"in_sample_accuracy={train_accuracy:.4f} positive_rate={positive_rate:.4f} | {validation_summary}",
                         ),
                     )
 
             job.note(
                 f"trained on {len(dataset)} ticker-months "
-                f"({dataset['month'].min()} to {dataset['month'].max()}), "
-                f"train_accuracy={train_accuracy:.4f}"
+                f"({dataset['month'].min()} to {dataset['month'].max()}): "
+                f"{validation_summary}"
             )
 
             print(f"Trained model {model_version}")
             print(f"  training rows (ticker-months): {len(dataset)}")
             print(f"  month range: {dataset['month'].min()} to {dataset['month'].max()}")
-            print(f"  train accuracy: {train_accuracy:.4f}")
+            print(f"  in-sample accuracy: {train_accuracy:.4f} (vs {1-positive_rate:.4f} all-negative baseline — not a quality metric)")
             print(f"  actual positive rate: {positive_rate:.4f}  (expect ~0.10, top-decile by construction)")
             print(f"  predicted positive rate: {predicted_positive_rate:.4f}")
             print(f"  coefficients: {coefficients}")

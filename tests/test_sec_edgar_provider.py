@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from unittest.mock import MagicMock, patch
 
 from src.providers.price_provider_base import PriceProviderError
@@ -8,7 +8,7 @@ from src.providers.sec_edgar_provider import SECEdgarProvider, _pad_cik
 
 def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=None,
                           op_income=None, depreciation=None, op_cash_flow=None,
-                          capex=None, eps=None, shares=None, dei_shares=None,
+                          capex=None, eps=None, shares=None, dei_shares=None, revenue=None,
                           net_income_tag="NetIncomeLoss",
                           equity_tag="StockholdersEquity", eps_tag="EarningsPerShareDiluted"):
     """Builds a minimal-but-realistic companyfacts JSON shape.
@@ -22,14 +22,17 @@ def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=Non
     us_gaap = {}
     dei = {}
 
+    def filed_after(end, days=40):
+        return (date.fromisoformat(end) + timedelta(days=days)).isoformat()
+
     def duration_concept(entries):
-        return {"units": {"USD": [{"start": s, "end": e, "val": v} for s, e, v in entries]}}
+        return {"units": {"USD": [{"start": s, "end": e, "val": v, "filed": filed_after(e)} for s, e, v in entries]}}
 
     def instant_concept(entries):
-        return {"units": {"USD": [{"end": e, "val": v} for e, v in entries]}}
+        return {"units": {"USD": [{"end": e, "val": v, "filed": filed_after(e)} for e, v in entries]}}
 
     def instant_shares_concept(entries):
-        return {"units": {"shares": [{"end": e, "val": v} for e, v in entries]}}
+        return {"units": {"shares": [{"end": e, "val": v, "filed": filed_after(e)} for e, v in entries]}}
 
     if net_income:
         us_gaap[net_income_tag] = duration_concept(net_income)
@@ -49,6 +52,8 @@ def _fake_company_facts(net_income=None, equity=None, liabilities=None, cash=Non
         us_gaap["PaymentsToAcquirePropertyPlantAndEquipment"] = duration_concept(capex)
     if eps:
         us_gaap[eps_tag] = duration_concept(eps)
+    if revenue:
+        us_gaap["RevenueFromContractWithCustomerExcludingAssessedTax"] = duration_concept(revenue)
     if shares:
         us_gaap["CommonStockSharesOutstanding"] = instant_shares_concept(shares)
     if dei_shares:
@@ -147,7 +152,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         )
         # op_income tagged a couple days off from net_income's end date
         facts["facts"]["us-gaap"]["OperatingIncomeLoss"] = {
-            "units": {"USD": [{"start": "2025-10-02", "end": "2025-12-30", "val": 1200000}]}
+            "units": {"USD": [{"start": "2025-10-02", "end": "2025-12-30", "val": 1200000, "filed": "2026-02-09"}]}
         }
         mock_fetch.return_value = facts
         conn = MagicMock()
@@ -402,10 +407,10 @@ class TestSECEdgarProvider(unittest.TestCase):
             equity=[("2025-12-31", 10000000)],
         )
         facts["facts"]["us-gaap"]["LiabilitiesCurrent"] = {
-            "units": {"USD": [{"end": "2025-12-31", "val": 3000000}]}
+            "units": {"USD": [{"end": "2025-12-31", "val": 3000000, "filed": "2026-02-09"}]}
         }
         facts["facts"]["us-gaap"]["LiabilitiesNoncurrent"] = {
-            "units": {"USD": [{"end": "2025-12-31", "val": 2000000}]}
+            "units": {"USD": [{"end": "2025-12-31", "val": 2000000, "filed": "2026-02-09"}]}
         }
         mock_fetch.return_value = facts
 
@@ -537,7 +542,7 @@ class TestSECEdgarProvider(unittest.TestCase):
             # no shares=... passed under any of the normal tags
         )
         facts["facts"]["us-gaap"]["WeightedAverageNumberOfDilutedSharesOutstanding"] = {
-            "units": {"shares": [{"start": "2025-10-01", "end": "2025-12-31", "val": 500}]}
+            "units": {"shares": [{"start": "2025-10-01", "end": "2025-12-31", "val": 500, "filed": "2026-02-09"}]}
         }
         mock_fetch.return_value = facts
         conn = MagicMock()
@@ -626,6 +631,118 @@ class TestSECEdgarProvider(unittest.TestCase):
 
         printed = " ".join(str(c) for c in mock_print.call_args_list)
         self.assertNotIn("market cap never computed", printed)
+
+
+class TestPointInTimeFundamentals(unittest.TestCase):
+    """Earnings must not be knowable before they were filed, and later
+    restatements must not rewrite originally reported values."""
+
+    def setUp(self):
+        self.provider = SECEdgarProvider(user_agent="test test@example.com")
+
+    def _fetch(self, facts):
+        with patch.object(self.provider, "_fetch_company_facts", return_value=facts):
+            return self.provider.fetch_fundamentals("TEST", "123")
+
+    def test_filed_date_is_publication_date_not_period_end(self):
+        facts = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 100)],
+            equity=[("2025-12-31", 1000)],
+        )
+        rows = self._fetch(facts)
+        self.assertEqual(rows[0].report_date, date(2025, 12, 31))
+        self.assertEqual(rows[0].filed_date, date(2026, 2, 9))  # end + 40d
+
+    def test_restated_value_does_not_overwrite_original(self):
+        facts = {"facts": {"us-gaap": {
+            "NetIncomeLoss": {"units": {"USD": [
+                {"start": "2025-10-01", "end": "2025-12-31", "val": 100, "filed": "2026-02-10"},
+                # comparative in next year's 10-K, restated upward
+                {"start": "2025-10-01", "end": "2025-12-31", "val": 999, "filed": "2027-02-10"},
+            ]}},
+            "StockholdersEquity": {"units": {"USD": [
+                {"end": "2025-12-31", "val": 1000, "filed": "2026-02-10"},
+            ]}},
+        }, "dei": {}}}
+        rows = self._fetch(facts)
+        self.assertAlmostEqual(rows[0].roe, 0.1)  # 100/1000, not 999/1000
+        self.assertEqual(rows[0].filed_date, date(2026, 2, 10))
+
+    def test_annual_fact_does_not_overwrite_quarter_same_end(self):
+        facts = {"facts": {"us-gaap": {
+            "NetIncomeLoss": {"units": {"USD": [
+                {"start": "2025-01-01", "end": "2025-12-31", "val": 400, "filed": "2026-02-10"},
+                {"start": "2025-10-01", "end": "2025-12-31", "val": 100, "filed": "2026-02-10"},
+            ]}},
+            "StockholdersEquity": {"units": {"USD": [
+                {"end": "2025-12-31", "val": 1000, "filed": "2026-02-10"},
+            ]}},
+        }, "dei": {}}}
+        rows = self._fetch(facts)
+        self.assertAlmostEqual(rows[0].roe, 0.1)
+
+    def test_q4_derived_from_annual_minus_nine_months(self):
+        facts = {"facts": {"us-gaap": {
+            "NetIncomeLoss": {"units": {"USD": [
+                {"start": "2025-01-01", "end": "2025-09-30", "val": 300, "filed": "2025-11-05"},
+                {"start": "2025-01-01", "end": "2025-12-31", "val": 450, "filed": "2026-02-10"},
+            ]}},
+            "StockholdersEquity": {"units": {"USD": [
+                {"end": "2025-12-31", "val": 1000, "filed": "2026-02-10"},
+            ]}},
+        }, "dei": {}}}
+        rows = self._fetch(facts)
+        q4 = [r for r in rows if r.report_date == date(2025, 12, 31)][0]
+        self.assertAlmostEqual(q4.roe, 0.15)  # (450-300)/1000
+        self.assertEqual(q4.filed_date, date(2026, 2, 10))
+
+    def test_fact_without_filed_date_is_dropped(self):
+        facts = {"facts": {"us-gaap": {
+            "NetIncomeLoss": {"units": {"USD": [
+                {"start": "2025-10-01", "end": "2025-12-31", "val": 100},
+            ]}},
+            "StockholdersEquity": {"units": {"USD": [
+                {"end": "2025-12-31", "val": 1000, "filed": "2026-02-10"},
+            ]}},
+        }, "dei": {}}}
+        rows = self._fetch(facts)
+        self.assertIsNone(rows[0].roe)
+
+
+
+
+class TestMarginStability(unittest.TestCase):
+    def setUp(self):
+        self.provider = SECEdgarProvider(user_agent="test test@example.com")
+
+    @patch.object(SECEdgarProvider, "_fetch_company_facts")
+    def test_margin_stability_from_operating_margin_history(self, mock_fetch):
+        quarters = [
+            ("2025-01-01", "2025-03-31"), ("2025-04-01", "2025-06-30"),
+            ("2025-07-01", "2025-09-30"), ("2025-10-01", "2025-12-31"),
+        ]
+        mock_fetch.return_value = _fake_company_facts(
+            net_income=[(start, end, 100) for start, end in quarters],
+            equity=[("2025-12-31", 10000)],
+            op_income=[(start, end, val) for (start, end), val in zip(quarters, [20, 30, 20, 30])],
+            revenue=[(start, end, 100) for start, end in quarters],
+        )
+        rows = sorted(
+            self.provider.fetch_fundamentals("TEST", "0000320193"),
+            key=lambda r: r.report_date,
+        )
+        self.assertIsNone(rows[0].margin_stability)  # <2 quarters: NULL, not fabricated
+        self.assertAlmostEqual(rows[-1].margin_stability, 0.05)  # pstdev(.2,.3,.2,.3)
+
+    @patch.object(SECEdgarProvider, "_fetch_company_facts")
+    def test_margin_stability_none_without_revenue(self, mock_fetch):
+        mock_fetch.return_value = _fake_company_facts(
+            net_income=[("2025-10-01", "2025-12-31", 100)],
+            equity=[("2025-12-31", 10000)],
+            op_income=[("2025-10-01", "2025-12-31", 20)],
+        )
+        rows = self.provider.fetch_fundamentals("TEST", "0000320193")
+        self.assertIsNone(rows[0].margin_stability)
 
 
 if __name__ == "__main__":

@@ -96,16 +96,17 @@ def upsert_fundamentals_rows(conn, rows):
             cur.executemany(
                 """
                 INSERT INTO fundamentals (ticker, report_date, filed_date, roe, ev_ebitda,
-                                           fcf_yield, debt_equity, earnings_variance)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                           fcf_yield, debt_equity, earnings_variance, margin_stability)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (ticker, report_date) DO UPDATE SET
                     filed_date = EXCLUDED.filed_date, roe = EXCLUDED.roe,
                     ev_ebitda = EXCLUDED.ev_ebitda, fcf_yield = EXCLUDED.fcf_yield,
-                    debt_equity = EXCLUDED.debt_equity, earnings_variance = EXCLUDED.earnings_variance
+                    debt_equity = EXCLUDED.debt_equity, earnings_variance = EXCLUDED.earnings_variance,
+                    margin_stability = EXCLUDED.margin_stability
                 """,
                 [
                     (r.ticker, r.report_date, r.filed_date, r.roe, r.ev_ebitda,
-                     r.fcf_yield, r.debt_equity, r.earnings_variance)
+                     r.fcf_yield, r.debt_equity, r.earnings_variance, r.margin_stability)
                     for r in rows
                 ],
             )

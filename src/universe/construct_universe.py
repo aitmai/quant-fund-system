@@ -50,20 +50,45 @@ def parse_bare_ticker_list(text: str) -> List[str]:
     return tickers
 
 
+class UniverseSyncError(RuntimeError):
+    """Fetched constituents look like a source failure, not an index."""
+
+
+# A real index reconstitution removes a handful of names. Anything past
+# this share of the current auto universe in one sync is a broken fetch
+# (empty page, changed layout, partial parse), not turnover.
+MAX_REMOVAL_FRACTION = 0.10
+MAX_REMOVAL_FLOOR = 10
+
+
 def _fetch_selected_sources(include_sp500: bool, include_russell1000: bool) -> Dict[str, dict]:
-    """Returns {ticker: {company_name, sector, source_index}}, deduped
-    (Russell 1000 constituent info wins on overlap since it's the broader
-    index and this repo treats S&P 500 as informational tagging only)."""
-    combined: Dict[str, dict] = {}
+    """Fetch selected index sources, deduped (Russell 1000 wins on overlap
+    since it's the broader index; S&P 500 is informational tagging only).
 
+    Fails closed if any selected source returns zero rows: the fetchers
+    return [] on every failure (HTTP error, bot block, layout change), which
+    must never look like an empty index and wipe the auto universe. Russell
+    is documented best-effort -- if blocked, rerun without it rather than
+    letting its absence delete Russell-only tickers.
+    """
+    selected = []
     if include_sp500:
-        for row in index_sources.fetch_sp500_constituents():
-            combined[row["ticker"]] = {**row, "source_index": "sp500"}
-
+        selected.append(("sp500", index_sources.fetch_sp500_constituents))
     if include_russell1000:
-        for row in index_sources.fetch_russell1000_constituents():
-            combined[row["ticker"]] = {**row, "source_index": "russell1000"}
+        selected.append(("russell1000", index_sources.fetch_russell1000_constituents))
+    if not selected:
+        raise UniverseSyncError("no index sources selected; refusing to sync")
 
+    combined: Dict[str, dict] = {}
+    for source, fetch in selected:
+        rows = fetch()
+        if not rows:
+            raise UniverseSyncError(
+                f"{source} constituent fetch returned 0 rows; refusing to sync "
+                f"(treating as source failure, universe left untouched)"
+            )
+        for row in rows:
+            combined[row["ticker"]] = {**row, "source_index": source}
     return combined
 
 
@@ -88,6 +113,17 @@ def sync_index_universe(
 
     to_add = fetched_tickers - current_auto_tickers
     to_remove = current_auto_tickers - fetched_tickers
+
+    # Partial-parse guard: a truncated table (e.g. 10 of ~500 rows) passes
+    # the zero-row check and would still deactivate the other ~490.
+    removal_cap = max(MAX_REMOVAL_FLOOR, int(len(current_auto_tickers) * MAX_REMOVAL_FRACTION))
+    if len(to_remove) > removal_cap:
+        raise UniverseSyncError(
+            f"sync would remove {len(to_remove)} of {len(current_auto_tickers)} active "
+            f"auto tickers (cap {removal_cap}) after fetching only {len(fetched_tickers)}; "
+            f"refusing as a likely partial/failed fetch. Universe left untouched."
+        )
+
     today = date.today()
 
     with conn:

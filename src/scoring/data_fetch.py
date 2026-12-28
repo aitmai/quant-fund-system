@@ -85,7 +85,7 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
             cur.execute(
                 """
                 SELECT ticker, report_date, filed_date, roe, ev_ebitda,
-                       fcf_yield, debt_equity, earnings_variance
+                       fcf_yield, debt_equity, earnings_variance, margin_stability
                 FROM fundamentals
                 WHERE filed_date <= %s
                 ORDER BY ticker, filed_date ASC
@@ -95,7 +95,10 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
             rows = cur.fetchall()
     df = pd.DataFrame(
         rows,
-        columns=["ticker", "report_date", "filed_date", "roe", "ev_ebitda", "fcf_yield", "debt_equity", "earnings_variance"],
+        columns=[
+            "ticker", "report_date", "filed_date", "roe", "ev_ebitda",
+            "fcf_yield", "debt_equity", "earnings_variance", "margin_stability",
+        ],
     )
     if df.empty:
         return df

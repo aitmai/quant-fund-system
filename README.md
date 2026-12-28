@@ -91,14 +91,26 @@ Two design calls made 2026-07-13 that DESIGN.md itself doesn't specify:
 Every run prints a diagnostic: how many active tickers are missing each
 factor, against the total active universe — not buried in a warning.
 
-**Known gap, flagged not silently decided:** DESIGN.md specifies Quality
-as "ROE, margin stability, debt/equity," but the `fundamentals` table
-(built in Phase 1) has no margin-history column. `earnings_variance`
-(trailing-4-quarter EPS stdev, already computed during ingestion) is
-substituted as the stability component — a genuine proxy, not the same
-metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
-fix #5 removed the fixed-weight composite this column was presumably
-built around, and no per-factor decile meaning is specified anywhere.
+**Margin stability (migration 006):** Quality's stability input is now the
+trailing-4Q stdev of operating margin (`fundamentals.margin_stability`,
+NULL when unavailable; never imputed). Scoring prefers it and falls back
+to the `earnings_variance` EPS-stdev proxy as a separate sub-metric since
+their units differ. Re-run fundamentals ingestion after migration 006 to
+backfill. `factor_scores.decile_rank` stays NULL (DESIGN.md fix #5).
+
+## Stage 3 — ML Ranking validation
+
+`scripts/train_ml_ranking_model.py` reports purged walk-forward metrics
+(`src/scoring/validation.py`): expanding folds, 1-month embargo, AUC,
+precision@decile vs ~10% base, IC. Training joins feature month M to
+month M+1's label — the old same-month join leaked forward returns.
+
+## Fundamentals are point-in-time
+
+EDGAR `filed` dates define `filed_date` (latest input filing, never period
+end); earliest-filed values win over restatements, and quarters beat
+YTD/annual facts sharing an end date (Q4 = annual - 9M when needed).
+Existing `fundamentals`/`factor_scores` need re-backfilling.
 
 ## Build sequence
 

@@ -63,5 +63,67 @@ class TestUniverseCikPersistence(unittest.TestCase):
         self.assertEqual(len(backfill_calls), 0)
 
 
+def _rows(tickers):
+    return [{"ticker": t, "company_name": t, "sector": "Tech", "cik": None} for t in tickers]
+
+
+def _write_calls(cursor):
+    return [
+        c for c in cursor.execute.call_args_list
+        if not c[0][0].lstrip().upper().startswith("SELECT")
+    ]
+
+
+class TestUniverseSyncFailsClosed(unittest.TestCase):
+    """A failed/partial constituent fetch must never deactivate the universe."""
+
+    @patch("src.universe.construct_universe.index_sources")
+    def test_empty_fetch_raises_and_writes_nothing(self, mock_sources):
+        mock_sources.fetch_sp500_constituents.return_value = []
+        conn, cursor = _fake_conn()
+        cursor.fetchall.return_value = [(f"T{i}",) for i in range(500)]
+
+        with self.assertRaises(construct_universe.UniverseSyncError):
+            construct_universe.sync_index_universe(conn, include_sp500=True, include_russell1000=False)
+        self.assertEqual(_write_calls(cursor), [])
+
+    @patch("src.universe.construct_universe.index_sources")
+    def test_partial_parse_raises_and_writes_nothing(self, mock_sources):
+        # Truncated table: 10 of 500 rows extracted.
+        mock_sources.fetch_sp500_constituents.return_value = _rows([f"T{i}" for i in range(10)])
+        conn, cursor = _fake_conn()
+        cursor.fetchall.return_value = [(f"T{i}",) for i in range(500)]
+
+        with self.assertRaises(construct_universe.UniverseSyncError):
+            construct_universe.sync_index_universe(conn, include_sp500=True, include_russell1000=False)
+        self.assertEqual(_write_calls(cursor), [])
+
+    @patch("src.universe.construct_universe.index_sources")
+    def test_failed_russell_cannot_hide_behind_sp500(self, mock_sources):
+        mock_sources.fetch_sp500_constituents.return_value = _rows([f"T{i}" for i in range(500)])
+        mock_sources.fetch_russell1000_constituents.return_value = []
+        conn, cursor = _fake_conn()
+        cursor.fetchall.return_value = [(f"T{i}",) for i in range(500)]
+
+        with self.assertRaises(construct_universe.UniverseSyncError):
+            construct_universe.sync_index_universe(conn, include_sp500=True, include_russell1000=True)
+        self.assertEqual(_write_calls(cursor), [])
+
+    @patch("src.universe.construct_universe.index_sources")
+    def test_normal_turnover_still_syncs(self, mock_sources):
+        # 2 dropped, 1 added out of 500: real reconstitution scale.
+        mock_sources.fetch_sp500_constituents.return_value = _rows(
+            [f"T{i}" for i in range(498)] + ["NEWCO"]
+        )
+        conn, cursor = _fake_conn()
+        cursor.fetchall.return_value = [(f"T{i}",) for i in range(500)]
+
+        result = construct_universe.sync_index_universe(
+            conn, include_sp500=True, include_russell1000=False
+        )
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual(result["added"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

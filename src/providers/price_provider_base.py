@@ -86,7 +86,7 @@ class FundamentalsRow:
     """Shared output shape for fundamentals providers (FMP, SEC EDGAR).
     Kept here rather than duplicated in each provider module."""
 
-    def __init__(self, ticker, report_date, filed_date, roe, ev_ebitda, fcf_yield, debt_equity, earnings_variance):
+    def __init__(self, ticker, report_date, filed_date, roe, ev_ebitda, fcf_yield, debt_equity, earnings_variance, margin_stability=None):
         self.ticker = ticker
         self.report_date = report_date
         self.filed_date = filed_date
@@ -95,3 +95,6 @@ class FundamentalsRow:
         self.fcf_yield = fcf_yield
         self.debt_equity = debt_equity
         self.earnings_variance = earnings_variance
+        # Trailing-4Q stdev of operating margin (DESIGN.md Quality input);
+        # None when provider/history can't supply it — never fabricated.
+        self.margin_stability = margin_stability

@@ -116,15 +116,45 @@ def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = No
     return df
 
 
+def _add_months(month, n: int):
+    """First-of-month date arithmetic without a dateutil dependency."""
+    total = (month.year * 12 + (month.month - 1)) + n
+    return month.replace(year=total // 12, month=total % 12 + 1, day=1)
+
+
+def join_features_to_next_month_labels(features: pd.DataFrame, labels: pd.DataFrame,
+                                       as_of_date: Optional[date] = None) -> pd.DataFrame:
+    """Join feature month M to month M+1's label — NEVER month M.
+
+    Month M's label measures a forward return beginning inside month M, so
+    a same-month join lets late-month factor scores encode part of the very
+    return being predicted. Joining M -> M+1 matches inference semantics
+    (this month's factors rank next month's outperformers).
+
+    Point-in-time guard: when as_of_date is given, labels later than
+    as_of month - 2 are dropped because their forward windows have not
+    concluded yet (DESIGN.md §8.2).
+    """
+    label_cols = ["label_month", "forward_return_pct", "outperform_label"]
+    if features.empty or labels.empty:
+        return features.assign(**{c: pd.Series(dtype="object") for c in label_cols})
+    labels = labels.rename(columns={"month": "label_month"}).copy()
+    labels["month"] = labels["label_month"].apply(lambda m: _add_months(m, -1))
+    if as_of_date is not None:
+        latest_knowable = _add_months(as_of_date.replace(day=1), -2)
+        labels = labels[labels["label_month"] <= latest_knowable]
+    return features.merge(
+        labels[["ticker", "month", *label_cols]], on=["ticker", "month"], how="inner"
+    )
+
+
 def build_monthly_dataset(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
-    """Join monthly features + monthly labels on (ticker, month).
-    Rows without a label (too recent — forward window hasn't concluded)
-    are naturally dropped by the inner join; that's correct for
-    TRAINING (can't train on an unknown outcome) but this function is
-    also reused for the label-free case by callers who only need
-    fetch_monthly_features() directly for inference, not this join.
+    """Monthly training set: feature month M joined to month M+1's label.
+    Rows whose next-month label is not yet knowable as of as_of_date are
+    dropped; inference uses fetch_monthly_features() directly. Returns
+    features plus label_month, forward_return_pct (for validation's IC),
+    and outperform_label.
     """
     features = fetch_monthly_features(conn, as_of_date, months_back)
     labels = fetch_monthly_labels(conn, as_of_date, months_back)
-    merged = features.merge(labels[["ticker", "month", "outperform_label"]], on=["ticker", "month"], how="inner")
-    return merged
+    return join_features_to_next_month_labels(features, labels, as_of_date)

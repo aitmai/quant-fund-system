@@ -38,8 +38,8 @@ import bisect
 import os
 import statistics
 import sys
-from datetime import date, datetime
-from typing import Dict, List, Optional
+from datetime import date
+from typing import Dict, List, Optional, Tuple
 
 import requests
 
@@ -60,6 +60,7 @@ _LIABILITIES_CURRENT_TAGS = ("LiabilitiesCurrent",)
 _LIABILITIES_NONCURRENT_TAGS = ("LiabilitiesNoncurrent",)
 _CASH_TAGS = ("CashAndCashEquivalentsAtCarryingValue", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents")
 _OPERATING_INCOME_TAGS = ("OperatingIncomeLoss",)
+_REVENUE_TAGS = ("RevenueFromContractWithCustomerExcludingAssessedTax", "Revenues", "SalesRevenueNet")
 _DEPRECIATION_TAGS = ("DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet", "Depreciation")
 # EBITDA fallback when OperatingIncomeLoss isn't tagged at all (confirmed:
 # WDAY — common for SaaS/tech companies whose income statement structure
@@ -167,6 +168,7 @@ class SECEdgarProvider:
             liabilities_by_period = _sum_period_dicts(current, noncurrent)
         cash_by_period = _collect_instant_facts(us_gaap, _CASH_TAGS)
         operating_income_by_period = _collect_duration_facts(us_gaap, _OPERATING_INCOME_TAGS)
+        revenue_by_period = _collect_duration_facts(us_gaap, _REVENUE_TAGS)
         depreciation_by_period = _collect_duration_facts(us_gaap, _DEPRECIATION_TAGS)
         interest_expense_by_period = _collect_duration_facts(us_gaap, _INTEREST_EXPENSE_TAGS)
         income_tax_by_period = _collect_duration_facts(us_gaap, _INCOME_TAX_TAGS)
@@ -231,6 +233,7 @@ class SECEdgarProvider:
 
         results = []
         eps_history = []  # for trailing-window earnings_variance, built up in date order
+        margin_history = []  # trailing operating margins, same pattern
         missing_field_counts = {"roe": 0, "debt_equity": 0, "ev_ebitda": 0, "fcf_yield": 0}
         # Diagnostic breakdown for WHY market cap (and therefore ev_ebitda/
         # fcf_yield) came back None — this is the ambiguity the original
@@ -250,26 +253,28 @@ class SECEdgarProvider:
         fcf_yield_failure_reasons = {"no_market_cap": 0, "no_operating_cash_flow": 0, "ok": 0}
 
         for report_date_str in report_dates:
-            net_income = net_income_by_period.get(report_date_str)
-            equity = _nearest(equity_by_period, report_date_str)
-            liabilities = _nearest(liabilities_by_period, report_date_str)
-            cash = _nearest(cash_by_period, report_date_str)
-            # NOTE (confirmed 2026-07-13, ~30 tickers across every sector):
-            # these four used to look up via exact-match .get(report_date_str),
-            # unlike equity/liabilities/cash above which use _nearest(). XBRL
-            # concepts within the SAME filing don't always share identical
-            # end-dates (dimensional/segment reporting quirks), so exact match
-            # was systematically failing here even when the data existed a day
-            # or two off — exactly why debt_equity (built from the _nearest()
-            # fields) kept working while ev_ebitda/fcf_yield (built from these)
-            # kept failing for every single period, with no company-specific
-            # pattern to it.
-            op_income = _nearest(operating_income_by_period, report_date_str)
-            depreciation = _nearest(depreciation_by_period, report_date_str)
-            op_cash_flow = _nearest(operating_cash_flow_by_period, report_date_str)
-            capex = _nearest(capex_by_period, report_date_str)
-            eps = _nearest(eps_by_period, report_date_str)
-            shares = _nearest_shares(shares_by_period, report_date_str)
+            # All inputs are resolved up front; filed_date is their latest
+            # filing date (point-in-time). _nearest() handles filings whose
+            # concept end dates differ by a day or two.
+            lookups = [
+                net_income_by_period.get(report_date_str, (None, None)),
+                _nearest(equity_by_period, report_date_str),
+                _nearest(liabilities_by_period, report_date_str),
+                _nearest(cash_by_period, report_date_str),
+                _nearest(operating_income_by_period, report_date_str),
+                _nearest(depreciation_by_period, report_date_str),
+                _nearest(operating_cash_flow_by_period, report_date_str),
+                _nearest(capex_by_period, report_date_str),
+                _nearest(eps_by_period, report_date_str),
+                _nearest_shares(shares_by_period, report_date_str),
+                _nearest(interest_expense_by_period, report_date_str),
+                _nearest(income_tax_by_period, report_date_str),
+            ]
+            input_filed_dates = [filed for _, filed in lookups if filed]
+            (
+                net_income, equity, liabilities, cash, op_income, depreciation,
+                op_cash_flow, capex, eps, shares, interest_expense, income_tax,
+            ) = [value for value, _ in lookups]
 
             roe = _safe_divide(net_income, equity)
             debt_equity = _safe_divide(liabilities, equity)  # broad definition: total liabilities / equity
@@ -283,9 +288,6 @@ class SECEdgarProvider:
             else:
                 market_cap, cap_reason = _lookup_market_cap(price_index, report_date_str, shares)
             market_cap_failure_reasons[cap_reason] += 1
-
-            interest_expense = _nearest(interest_expense_by_period, report_date_str)
-            income_tax = _nearest(income_tax_by_period, report_date_str)
 
             ebitda = None
             if op_income is not None:
@@ -326,24 +328,37 @@ class SECEdgarProvider:
                 fcf_yield_failure_reasons["ok"] += 1
 
             if eps is not None:
-                eps_history.append((report_date_str, eps))
-            earnings_variance = _trailing_eps_stdev(eps_history, report_date_str)
+                eps_history.append(eps)
+            earnings_variance = _trailing_stdev(eps_history)
+            # Operating margin is period-length invariant (the same duration
+            # feeds numerator and denominator); missing/zero revenue -> NULL.
+            revenue, revenue_filed = _nearest(revenue_by_period, report_date_str)
+            operating_margin = _safe_divide(op_income, revenue) if revenue and revenue > 0 else None
+            if operating_margin is not None:
+                if revenue_filed:
+                    input_filed_dates.append(revenue_filed)
+                margin_history.append(operating_margin)
+            margin_stability = _trailing_stdev(margin_history)
 
-            try:
-                report_date_obj = datetime.fromisoformat(report_date_str[:10]).date()
-            except ValueError:
+            report_date_obj = _parse_date(report_date_str)
+            if report_date_obj is None:
                 continue
+            # Point-in-time honesty (DESIGN §8.2): the row is knowable only
+            # once EVERY input was filed -- filed_date is the latest input
+            # filing date, never the period end.
+            filed_date_obj = max(input_filed_dates) if input_filed_dates else report_date_obj
 
             results.append(
                 FundamentalsRow(
                     ticker=ticker,
                     report_date=report_date_obj,
-                    filed_date=report_date_obj,  # EDGAR doesn't give a clean per-metric filed date in this view; see note below
+                    filed_date=filed_date_obj,
                     roe=roe,
                     ev_ebitda=ev_ebitda,
                     fcf_yield=fcf_yield,
                     debt_equity=debt_equity,
                     earnings_variance=earnings_variance,
+                    margin_stability=margin_stability,
                 )
             )
 
@@ -356,89 +371,138 @@ class SECEdgarProvider:
         return results
 
 
-def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
-    """Duration concepts (income statement items) have start+end dates.
-    Keyed by `end` date — the period's closing date, used as this
-    system's report_date anchor."""
+# A collected fact: (value, filed_date). filed_date travels with the value
+# everywhere -- a number without its publication date leaks earnings into
+# backtests weeks before anyone could have known them.
+Fact = Tuple[float, date]
+
+
+def _parse_date(value):
+    try:
+        return date.fromisoformat(str(value)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def _iter_fact_entries(concept: dict):
+    """Yield valid (start, end, value, filed) facts from one XBRL concept."""
+    for unit_values in concept.get("units", {}).values():
+        for entry in unit_values:
+            end = _parse_date(entry.get("end"))
+            filed = _parse_date(entry.get("filed"))
+            val = entry.get("val")
+            if end is not None and filed is not None and val is not None:
+                yield _parse_date(entry.get("start")), end, float(val), filed
+
+
+def _earliest_facts(taxonomy: dict, candidate_tags: tuple, key_fn) -> dict:
+    """First candidate tag with data, keeping the earliest-filed value per
+    key (companyfacts repeats periods as later-filed comparatives/restatements)."""
     for tag in candidate_tags:
         concept = taxonomy.get(tag)
         if not concept:
             continue
-        by_period = {}
-        for unit_values in concept.get("units", {}).values():
-            for entry in unit_values:
-                end = entry.get("end")
-                val = entry.get("val")
-                if end is not None and val is not None:
-                    by_period[end] = val
-        if by_period:
-            return by_period
+        facts = {}
+        for start, end, val, filed in _iter_fact_entries(concept):
+            key = key_fn(start, end)
+            if key not in facts or filed < facts[key][1]:
+                facts[key] = (val, filed)
+        if facts:
+            return facts
     return {}
 
 
-def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
-    """Instant concepts (balance sheet items) only have an `end` date
-    (a point in time, not a period) — same dict shape as duration facts
-    so both can be looked up the same way."""
-    return _collect_duration_facts(taxonomy, candidate_tags)
-
-
-def _sum_period_dicts(a: Dict[str, float], b: Dict[str, float]) -> Dict[str, float]:
-    """Sums two per-period dicts by date, treating a missing side as 0
-    rather than dropping the period — used for the Liabilities =
-    LiabilitiesCurrent + LiabilitiesNoncurrent fallback. Returns {} if
-    BOTH inputs are empty (nothing to sum), so callers can still tell
-    "no data at all" from "data present, summed to zero"."""
-    if not a and not b:
+def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, Fact]:
+    """Duration concepts keyed by period `end`, with point-in-time rules:
+    earliest-filed value wins; entries without `filed` are dropped; quarters
+    are preferred over annual/YTD sharing an end date, and Q4 is derived as
+    annual minus 9M when no standalone quarter is tagged."""
+    periods = _earliest_facts(taxonomy, candidate_tags, lambda start, end: (start, end))
+    if not periods:
         return {}
-    dates = set(a.keys()) | set(b.keys())
-    return {d: a.get(d, 0) + b.get(d, 0) for d in dates}
+
+    by_end = {}
+    for (start, end), (val, filed) in periods.items():
+        duration = (end - start).days if start else None
+        by_end.setdefault(end, []).append((duration, start, val, filed))
+
+    result = {}
+    for end, options in by_end.items():
+        quarters = [o for o in options if o[0] is not None and 60 <= o[0] <= 120]
+        if quarters:
+            _, _, val, filed = min(quarters, key=lambda o: abs(o[0] - 91))
+            result[end.isoformat()] = (val, filed)
+            continue
+
+        derived = None
+        for _, a_start, a_val, a_filed in options:
+            if not (a_start and 300 <= (end - a_start).days <= 400):
+                continue
+            for (s2, e2), (v2, f2) in periods.items():
+                if s2 == a_start and e2 < end and 240 <= (e2 - s2).days <= 300:
+                    derived = (a_val - v2, max(a_filed, f2))
+                    break
+            if derived is not None:
+                break
+        if derived is not None:
+            result[end.isoformat()] = derived
+            continue
+
+        # No quarter or derivable Q4: shortest available duration (e.g. YTD
+        # cash flow, which filers rarely break out quarterly).
+        _, _, val, filed = min(options, key=lambda o: o[0] if o[0] is not None else 10**9)
+        result[end.isoformat()] = (val, filed)
+    return result
 
 
-def _nearest(by_period: Dict[str, float], target_date_str: str) -> Optional[float]:
-    """Balance-sheet (instant) concepts don't always land on the exact
-    same date as the income-statement anchor date — find the closest
-    available date at or before the target rather than requiring an
-    exact match, which would drop most rows for no good reason."""
+def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, Fact]:
+    """Instant concepts keyed by `end`, earliest-filed value wins."""
+    return _earliest_facts(taxonomy, candidate_tags, lambda start, end: end.isoformat())
+
+
+def _sum_period_dicts(a: Dict[str, Fact], b: Dict[str, Fact]) -> Dict[str, Fact]:
+    """Sum current + noncurrent liabilities; filed date is the later of both."""
+    out = {}
+    for d in set(a) | set(b):
+        va, fa = a.get(d, (0, None))
+        vb, fb = b.get(d, (0, None))
+        out[d] = (va + vb, max((f for f in (fa, fb) if f), default=None))
+    return out
+
+
+def _nearest(by_period: Dict[str, Fact], target_date_str: str):
+    """Closest fact at or before target, as (value, filed_date);
+    (None, None) when nothing qualifies."""
     if not by_period:
-        return None
+        return None, None
     if target_date_str in by_period:
         return by_period[target_date_str]
     candidates = [d for d in by_period if d <= target_date_str]
     if not candidates:
-        return None
+        return None, None
     return by_period[max(candidates)]
 
 
-def _nearest_shares(by_period: Dict[str, float], target_date_str: str, max_days_tolerance: int = 45) -> Optional[float]:
-    """Shares-outstanding specifically needs a DIFFERENT search direction
-    than _nearest(): cover-page disclosures (dei:EntityCommonStockSharesOutstanding)
-    are dated shortly AFTER the fiscal period end (confirmed against a live
-    AAPL response: shares dated 2009-10-16 for a period ending 2009-09-26),
-    not at/before it like true balance-sheet facts. _nearest()'s at-or-before
-    logic systematically finds nothing for any company relying on this tag
-    (confirmed real case: CVNA) — this searches both directions instead,
-    picking whichever date is closest in absolute terms, within a tolerance
-    window (share counts don't meaningfully change day-to-day, so a nearby
-    date either direction is a reasonable stand-in)."""
+def _nearest_shares(by_period: Dict[str, Fact], target_date_str: str, max_days_tolerance: int = 45):
+    """Shares-outstanding searches both directions within tolerance
+    (cover-page disclosures are dated shortly AFTER period end); returns
+    (value, filed_date) like _nearest."""
     if not by_period:
-        return None
+        return None, None
     if target_date_str in by_period:
         return by_period[target_date_str]
-    try:
-        target = date.fromisoformat(target_date_str[:10])
-    except ValueError:
-        return None
+    target = _parse_date(target_date_str)
+    if target is None:
+        return None, None
     best_date_str, best_diff = None, None
     for d in by_period:
-        try:
-            d_date = date.fromisoformat(d[:10])
-        except ValueError:
+        d_date = _parse_date(d)
+        if d_date is None:
             continue
         diff = abs((d_date - target).days)
         if diff <= max_days_tolerance and (best_diff is None or diff < best_diff):
             best_diff, best_date_str = diff, d
-    return by_period[best_date_str] if best_date_str is not None else None
+    return by_period[best_date_str] if best_date_str is not None else (None, None)
 
 
 def _safe_divide(numerator, denominator):
@@ -447,11 +511,9 @@ def _safe_divide(numerator, denominator):
     return numerator / denominator
 
 
-def _trailing_eps_stdev(eps_history: list, up_to_date_str: str) -> Optional[float]:
-    """Same trailing-4-quarter EPS stdev proxy used in fmp_fundamentals_provider.py —
-    kept identical so earnings_variance means the same thing regardless of
-    which provider produced it."""
-    window = [v for d, v in eps_history if d <= up_to_date_str][-4:]
+def _trailing_stdev(history: list) -> Optional[float]:
+    """Population stdev of the trailing 4 values (EPS or operating margin)."""
+    window = history[-4:]
     if len(window) < 2:
         return None
     return statistics.pstdev(window)
@@ -587,7 +649,7 @@ def _warn_if_fcf_yield_mostly_failed(ticker: str, reasons: dict, total_periods: 
 
 def _warn_if_market_cap_mostly_failed(
     ticker: str, reasons: dict, shares_source: str, total_periods: int,
-    shares_by_period: Dict[str, float] = None, report_dates: list = None,
+    shares_by_period: Dict[str, Fact] = None, report_dates: list = None,
 ):
     """Resolves the ambiguity the original ev_ebitda/fcf_yield warning
     couldn't: prints exactly which failure mode dominated, so this is

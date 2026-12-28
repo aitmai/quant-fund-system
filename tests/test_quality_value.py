@@ -6,7 +6,7 @@ import pandas as pd
 from src.scoring.quality_value import compute_quality_value_raw
 
 
-def _fundamentals_row(ticker, roe=None, debt_equity=None, earnings_variance=None, fcf_yield=None, ev_ebitda=None):
+def _fundamentals_row(ticker, roe=None, debt_equity=None, earnings_variance=None, fcf_yield=None, ev_ebitda=None, margin_stability=None):
     return {
         "ticker": ticker,
         "report_date": date(2025, 12, 31),
@@ -16,6 +16,7 @@ def _fundamentals_row(ticker, roe=None, debt_equity=None, earnings_variance=None
         "fcf_yield": fcf_yield,
         "debt_equity": debt_equity,
         "earnings_variance": earnings_variance,
+        "margin_stability": margin_stability,
     }
 
 
@@ -66,6 +67,21 @@ class TestQualityValueRaw(unittest.TestCase):
         quality, _ = compute_quality_value_raw(df)
         self.assertEqual(set(quality["roe"].keys()), {"AAA", "BBB"})
         self.assertEqual(set(quality["debt_equity_inv"].keys()), {"BBB"})
+
+
+
+class TestMarginStability(unittest.TestCase):
+    def test_margin_preferred_over_eps_proxy_and_sign_inverted(self):
+        df = pd.DataFrame([_fundamentals_row("AAA", earnings_variance=0.3, margin_stability=0.02)])
+        quality, _ = compute_quality_value_raw(df)
+        self.assertEqual(quality["margin_stability"]["AAA"], -0.02)
+        self.assertNotIn("AAA", quality["earnings_stability"])
+
+    def test_eps_fallback_when_margin_missing(self):
+        df = pd.DataFrame([_fundamentals_row("AAA", earnings_variance=0.3, margin_stability=None)])
+        quality, _ = compute_quality_value_raw(df)
+        self.assertEqual(quality["earnings_stability"]["AAA"], -0.3)
+        self.assertNotIn("AAA", quality["margin_stability"])
 
 
 if __name__ == "__main__":
