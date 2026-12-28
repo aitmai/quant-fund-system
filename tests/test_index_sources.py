@@ -100,6 +100,7 @@ class TestSp500WikipediaSource(unittest.TestCase):
         aapl = next(r for r in results if r["ticker"] == "AAPL")
         self.assertEqual(aapl["company_name"], "Apple Inc.")
         self.assertEqual(aapl["sector"], "Information Technology")
+        self.assertEqual(aapl["date_added"], "1982-11-30")
 
     @patch("src.universe.index_sources.requests.get")
     def test_normalizes_dot_tickers_to_hyphen(self, mock_get):

@@ -21,6 +21,8 @@ Each function returns a list of dicts: {ticker, company_name, sector, cik}.
 `cik` (SEC's Central Index Key, 10-digit zero-padded) is only populated
 for the Wikipedia S&P 500 source — it's already a column in that table.
 Needed for SEC EDGAR fundamentals lookups (src/providers/sec_edgar_provider.py).
+The Wikipedia source also returns `date_added` (raw text of the date the
+company joined the index), used by scripts/run_factor_report.py.
 Market cap / avg dollar volume filtering happens downstream in
 construct_universe.py, once price_history exists to compute avg dollar
 volume from (a fresh constituent list has no volume history yet on day one).
@@ -73,6 +75,7 @@ _SYMBOL_HEADER_CANDIDATES = ("symbol", "tickersymbol", "ticker")
 _NAME_HEADER_CANDIDATES = ("security", "company", "name")
 _SECTOR_HEADER_CANDIDATES = ("gicssector",)  # deliberately NOT "gicssub-industry" — see _normalize_header_text's docstring re: the real header having zero space between "GICS" and "Sector"
 _CIK_HEADER_CANDIDATES = ("cik",)  # SEC's Central Index Key — needed for EDGAR lookups
+_DATE_ADDED_HEADER_CANDIDATES = ("dateadded",)
 
 
 def fetch_sp500_constituents() -> List[Dict]:
@@ -147,6 +150,7 @@ def _parse_wikipedia_constituents_table(table) -> List[Dict]:
     name_idx = _find_header_index(headers, _NAME_HEADER_CANDIDATES)
     sector_idx = _find_header_index(headers, _SECTOR_HEADER_CANDIDATES)
     cik_idx = _find_header_index(headers, _CIK_HEADER_CANDIDATES)
+    date_added_idx = _find_header_index(headers, _DATE_ADDED_HEADER_CANDIDATES)
 
     if symbol_idx is None:
         return []
@@ -181,6 +185,7 @@ def _parse_wikipedia_constituents_table(table) -> List[Dict]:
                 "company_name": cells[name_idx].get_text(strip=True) if name_idx is not None and len(cells) > name_idx else None,
                 "sector": cells[sector_idx].get_text(strip=True) if sector_idx is not None and len(cells) > sector_idx else None,
                 "cik": cik,
+                "date_added": cells[date_added_idx].get_text(strip=True) if date_added_idx is not None and len(cells) > date_added_idx else None,
             }
         )
     return results
