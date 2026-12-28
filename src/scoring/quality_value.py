@@ -5,7 +5,7 @@ FLAGGED ASSUMPTION: DESIGN.md specifies Quality as "ROE, margin
 stability, debt/equity" — but the `fundamentals` table (built in Phase 1,
 before Phase 2 was scoped) has no margin-history column at all. The
 closest available proxy is `earnings_variance` (trailing-4-quarter EPS
-stdev, computed during fundamentals ingestion) — an earnings-stability
+stdev relative to EPS size, computed during fundamentals ingestion) — an earnings-stability
 measure, not a margin-stability one. Substituted here rather than
 silently building toward a metric that was never actually stored. If
 margin stability specifically matters, that's a fundamentals-ingestion

@@ -94,7 +94,7 @@ factor, against the total active universe — not buried in a warning.
 **Known gap, flagged not silently decided:** DESIGN.md specifies Quality
 as "ROE, margin stability, debt/equity," but the `fundamentals` table
 (built in Phase 1) has no margin-history column. `earnings_variance`
-(trailing-4-quarter EPS stdev, already computed during ingestion) is
+(trailing-4-quarter EPS stdev relative to EPS size, already computed during ingestion) is
 substituted as the stability component — a genuine proxy, not the same
 metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably

@@ -35,10 +35,22 @@ class TestFMPFundamentalsMerge(unittest.TestCase):
         self.assertEqual(q4.ev_ebitda, 12.5)
         self.assertEqual(q4.fcf_yield, 0.04)
         self.assertEqual(q4.filed_date, date(2026, 2, 10))
-        self.assertIsNotNone(q4.earnings_variance)  # 4 quarters of EPS available
+        self.assertAlmostEqual(q4.earnings_variance, 0.1437, places=4)
 
         q1 = row_by_date[date(2025, 3, 31)]
         self.assertIsNone(q1.earnings_variance)  # only 1 quarter available, needs >=2
+
+    @patch.object(FMPFundamentalsProvider, "_get")
+    def test_missing_eps_does_not_pull_in_later_quarters(self, mock_get):
+        income = [
+            {"date": "2025-03-31", "eps": 1.0},
+            {"date": "2025-06-30", "eps": None},
+            {"date": "2025-09-30", "eps": 1.0},
+            {"date": "2025-12-31", "eps": 5.0},
+        ]
+        mock_get.side_effect = lambda path, ticker: income if path == "income-statement" else []
+        rows = {r.report_date: r for r in self.provider.fetch_fundamentals("TEST")}
+        self.assertEqual(rows[date(2025, 9, 30)].earnings_variance, 0.0)
 
     @patch.object(FMPFundamentalsProvider, "_get")
     def test_handles_missing_endpoint_data_gracefully(self, mock_get):

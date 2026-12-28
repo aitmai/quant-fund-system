@@ -51,13 +51,13 @@ corrected to the exact names your account actually returns.
 """
 
 import os
-import statistics
 import sys
 from datetime import date, datetime
 from typing import Dict, List, Optional
 
 import requests
 
+from .earnings_stability import relative_eps_variability
 from .price_provider_base import FundamentalsRow, PriceProviderError  # reuse the same exception shape
 
 FMP_BASE_URL = "https://financialmodelingprep.com/stable"
@@ -239,20 +239,20 @@ class FMPFundamentalsProvider:
             _warn_if_field_missing(ticker, "ev_ebitda", ratios + key_metrics, by_date)
             _warn_if_field_missing(ticker, "fcf_yield", ratios + key_metrics, by_date)
 
-        # earnings_variance: rolling stdev of trailing 4 quarters' EPS,
+        # earnings_variance: trailing 4 quarters' EPS stdev relative to EPS size,
         # a simple proxy for earnings stability (design doesn't pin down
         # an exact formula for this — flagging the assumption here so it's
         # easy to swap for something more precise, e.g. EPS surprise vs.
         # consensus, once an estimates data source is added).
         income_sorted = sorted(income, key=lambda r: r.get("date", ""))
-        eps_values = [r.get("eps") for r in income_sorted if r.get("eps") is not None]
-        for i, row in enumerate(income_sorted):
+        eps_history = []
+        for row in income_sorted:
             d = row.get("date")
             if not d:
                 continue
-            window = eps_values[max(0, i - 3): i + 1]
-            variance = statistics.pstdev(window) if len(window) >= 2 else None
-            by_date.setdefault(d, {})["earnings_variance"] = variance
+            if row.get("eps") is not None:
+                eps_history.append(row["eps"])
+            by_date.setdefault(d, {})["earnings_variance"] = relative_eps_variability(eps_history)
             by_date.setdefault(d, {}).setdefault("filed_date", row.get("fillingDate") or d)
 
         results = []

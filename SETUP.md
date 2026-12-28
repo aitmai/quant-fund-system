@@ -179,7 +179,7 @@ in this repo: validate manually first, automate second.
 ### Known open items (flagged, not silently resolved)
 
 - **Quality's "margin stability" input** is substituted with
-  `earnings_variance` (trailing-4-quarter EPS stdev) — the `fundamentals`
+  `earnings_variance` (trailing-4-quarter EPS stdev relative to EPS size) — the `fundamentals`
   table has no margin-history column. A real proxy, not the same metric.
 - **`factor_scores.decile_rank`** is left NULL — DESIGN.md's fix #5
   removed the fixed-weight composite this column presumably assumed, and

@@ -36,13 +36,13 @@ rejected with 403.
 
 import bisect
 import os
-import statistics
 import sys
 from datetime import date, datetime
 from typing import Dict, List, Optional
 
 import requests
 
+from .earnings_stability import relative_eps_variability
 from .price_provider_base import FundamentalsRow, PriceProviderError
 
 EDGAR_BASE_URL = "https://data.sec.gov/api/xbrl/companyfacts"
@@ -326,8 +326,8 @@ class SECEdgarProvider:
                 fcf_yield_failure_reasons["ok"] += 1
 
             if eps is not None:
-                eps_history.append((report_date_str, eps))
-            earnings_variance = _trailing_eps_stdev(eps_history, report_date_str)
+                eps_history.append(eps)
+            earnings_variance = relative_eps_variability(eps_history)
 
             try:
                 report_date_obj = datetime.fromisoformat(report_date_str[:10]).date()
@@ -445,16 +445,6 @@ def _safe_divide(numerator, denominator):
     if numerator is None or denominator in (None, 0):
         return None
     return numerator / denominator
-
-
-def _trailing_eps_stdev(eps_history: list, up_to_date_str: str) -> Optional[float]:
-    """Same trailing-4-quarter EPS stdev proxy used in fmp_fundamentals_provider.py —
-    kept identical so earnings_variance means the same thing regardless of
-    which provider produced it."""
-    window = [v for d, v in eps_history if d <= up_to_date_str][-4:]
-    if len(window) < 2:
-        return None
-    return statistics.pstdev(window)
 
 
 def _fetch_price_index(conn, ticker: str):

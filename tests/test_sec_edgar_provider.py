@@ -209,8 +209,7 @@ class TestSECEdgarProvider(unittest.TestCase):
         )
         rows = self.provider.fetch_fundamentals("TEST", "0000320193")
         last_row = sorted(rows, key=lambda r: r.report_date)[-1]
-        self.assertIsNotNone(last_row.earnings_variance)
-        self.assertGreater(last_row.earnings_variance, 0)
+        self.assertAlmostEqual(last_row.earnings_variance, 0.1437, places=4)
 
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
     def test_no_conn_means_ev_ebitda_and_fcf_yield_are_none(self, mock_fetch):
