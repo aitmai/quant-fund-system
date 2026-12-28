@@ -88,10 +88,22 @@ def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = No
     query = """
         SELECT ticker, date_trunc('month', score_date)::date AS month,
                AVG(forward_return_pct) AS forward_return_pct
-        FROM training_labels
+        FROM training_labels tl
         WHERE score_date <= %s
+          -- Match _forward_return_for_ticker: count trading rows from
+          -- the last price on or before score_date, even on holidays.
+          AND EXISTS (
+              SELECT 1 FROM price_history p
+              WHERE p.ticker = tl.ticker AND p.date <= %s
+                AND p.date >= (
+                    SELECT MAX(start_price.date) FROM price_history start_price
+                    WHERE start_price.ticker = tl.ticker AND start_price.date <= tl.score_date
+                )
+              ORDER BY p.date
+              OFFSET tl.horizon_trading_days
+          )
     """
-    params = [as_of_date]
+    params = [as_of_date, as_of_date]
     if months_back is not None:
         query += " AND score_date >= (date_trunc('month', %s::date) - make_interval(months => %s))"
         params.extend([as_of_date, months_back])
