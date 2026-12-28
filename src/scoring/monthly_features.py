@@ -70,6 +70,80 @@ def fetch_monthly_features(conn, as_of_date: date, months_back: Optional[int] = 
     return pd.DataFrame(rows, columns=colnames)
 
 
+# Calendar days of raw scores fetched for inference: one month back from
+# the latest score date, plus room for that latest date to sit a few
+# days before as_of_date (weekend, holiday, a skipped cron run).
+TRAILING_FETCH_DAYS = 45
+
+
+def trailing_month_features(scores: pd.DataFrame, as_of_date: date) -> pd.DataFrame:
+    """Inference features: one row per ticker, the mean of each factor
+    over the month ending on the latest score date on or before
+    as_of_date — the same span one training row averages.
+
+    Why not the calendar month (what inference did before): training
+    rows are full calendar months, ~21 daily scores (4-5 in the weekly
+    backfilled history). Inference took the current calendar month, so
+    on the first trading day of a month it averaged ONE day, and only
+    reached a full month's worth on the last day. The model was fit on
+    smoothed features and then fed noisy ones, more so the earlier in
+    the month — train/serve skew that raises no error and changes which
+    stocks make the top 10 depending on the date.
+
+    Only tickers scored on that latest date are returned, so a stock
+    that left the universe (no longer scored) is not ranked off its old
+    scores.
+
+    scores: rows of factor_scores with columns ticker, score_date and
+    FEATURE_COLUMNS (several rows per date are fine). Missing factor
+    values are skipped in the mean, like SQL AVG in training.
+
+    Returns columns: ticker, window_start, window_end, n_score_dates,
+    *FEATURE_COLUMNS. Empty if there is no score on or before as_of_date.
+    """
+    out_cols = ["ticker", "window_start", "window_end", "n_score_dates", *FEATURE_COLUMNS]
+    if scores.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    df = scores.copy()
+    df["score_date"] = pd.to_datetime(df["score_date"])
+    for col in FEATURE_COLUMNS:
+        df[col] = pd.to_numeric(df[col], errors="coerce")  # Decimal / None -> float / NaN
+    df = df[df["score_date"] <= pd.Timestamp(as_of_date)]
+    if df.empty:
+        return pd.DataFrame(columns=out_cols)
+
+    window_end = df["score_date"].max()
+    window_start = window_end - pd.DateOffset(months=1)  # exclusive
+    current = set(df.loc[df["score_date"] == window_end, "ticker"])
+    window = df[(df["score_date"] > window_start) & df["ticker"].isin(current)]
+
+    grouped = window.groupby("ticker")
+    result = grouped[FEATURE_COLUMNS].mean()
+    result["n_score_dates"] = grouped["score_date"].nunique()
+    result = result.reset_index()
+    result["window_start"] = (window_start + pd.Timedelta(days=1)).date()
+    result["window_end"] = window_end.date()
+    return result[out_cols].sort_values("ticker").reset_index(drop=True)
+
+
+def fetch_trailing_month_features(conn, as_of_date: date) -> pd.DataFrame:
+    """Raw factor_scores for the last TRAILING_FETCH_DAYS up to as_of_date,
+    reduced by trailing_month_features(). Used by the daily inference."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"""
+            SELECT ticker, score_date, {", ".join(FEATURE_COLUMNS)}
+            FROM factor_scores
+            WHERE score_date <= %s AND score_date > %s::date - %s
+            """,
+            [as_of_date, as_of_date, TRAILING_FETCH_DAYS],
+        )
+        rows = cur.fetchall()
+    scores = pd.DataFrame(rows, columns=["ticker", "score_date", *FEATURE_COLUMNS])
+    return trailing_month_features(scores, as_of_date)
+
+
 def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = None) -> pd.DataFrame:
     """Aggregate training_labels into one row per (ticker, month): the
     mean forward_return_pct within that month, then re-derive a monthly
@@ -120,9 +194,8 @@ def build_monthly_dataset(conn, as_of_date: date, months_back: Optional[int] = N
     """Join monthly features + monthly labels on (ticker, month).
     Rows without a label (too recent — forward window hasn't concluded)
     are naturally dropped by the inner join; that's correct for
-    TRAINING (can't train on an unknown outcome) but this function is
-    also reused for the label-free case by callers who only need
-    fetch_monthly_features() directly for inference, not this join.
+    TRAINING (can't train on an unknown outcome). Inference does not use
+    this join; it uses fetch_trailing_month_features().
     """
     features = fetch_monthly_features(conn, as_of_date, months_back)
     labels = fetch_monthly_labels(conn, as_of_date, months_back)
