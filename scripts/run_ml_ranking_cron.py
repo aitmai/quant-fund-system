@@ -33,13 +33,59 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
+from src.scoring.model_spec import predict_proba_from_spec, validate_spec
 from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_monthly_features
 
 
+def _warn_on_library_drift(model_version, library_versions):
+    """Unpickling an sklearn estimator with a different build than wrote
+    it is explicitly unsupported upstream: it raises
+    InconsistentVersionWarning -- a WARNING -- and may load with changed
+    behaviour rather than fail. This path has no way to detect that, so
+    say so loudly instead of scoring silently.
+
+    Warn rather than exit: halting the daily cron on a version bump
+    would be a worse outcome than a flagged run, and rows written before
+    migration 007 legitimately have no versions recorded. Models carrying
+    a model_spec never reach this function.
+    """
+    import numpy as np
+    import scipy
+    import sklearn
+
+    if not library_versions:
+        print(
+            f"  WARNING: model {model_version} predates migration 007, so it has no model_spec "
+            f"and no recorded library versions. Scoring from the pickle, unverified. "
+            f"Retrain to get an auditable, version-independent model.",
+            file=sys.stderr,
+        )
+        return
+
+    stored = library_versions if isinstance(library_versions, dict) else json.loads(library_versions)
+    running = {"scikit-learn": sklearn.__version__, "numpy": np.__version__, "scipy": scipy.__version__}
+    drifted = {k: (stored.get(k), v) for k, v in running.items() if stored.get(k) not in (None, v)}
+    if drifted:
+        detail = ", ".join(f"{k}: trained on {was}, running {now}" for k, (was, now) in drifted.items())
+        print(
+            f"  WARNING: model {model_version} was pickled by a different build ({detail}). "
+            f"Cross-version unpickling is unsupported and can change behaviour silently. "
+            f"Retrain, or pin back, before trusting today's ranking.",
+            file=sys.stderr,
+        )
+
+
 def _load_latest_model(cur):
+    """Return (model_version, predict_proba_fn, coefficients, source).
+
+    Prefers ml_models.model_spec -- the fitted numbers, applied in plain
+    NumPy -- over model_blob, the pickle. The spec needs no sklearn and
+    no particular library version, and it is what makes a published rank
+    auditable. See src/scoring/model_spec.py.
+    """
     cur.execute(
         """
-        SELECT model_version, model_blob, feature_names
+        SELECT model_version, model_blob, feature_names, model_spec, library_versions
         FROM ml_models
         ORDER BY trained_at DESC
         LIMIT 1
@@ -52,7 +98,7 @@ def _load_latest_model(cur):
             file=sys.stderr,
         )
         sys.exit(1)
-    model_version, model_blob, feature_names_json = row
+    model_version, model_blob, feature_names_json, model_spec_json, library_versions = row
     feature_names = feature_names_json if isinstance(feature_names_json, list) else json.loads(feature_names_json)
     if feature_names != FEATURE_COLUMNS:
         print(
@@ -62,8 +108,28 @@ def _load_latest_model(cur):
             file=sys.stderr,
         )
         sys.exit(1)
+
+    if model_spec_json is not None:
+        spec = model_spec_json if isinstance(model_spec_json, dict) else json.loads(model_spec_json)
+        # Raises rather than scoring on a spec it cannot vouch for --
+        # including a feature order that no longer matches, which would
+        # silently score the wrong columns.
+        validate_spec(spec, FEATURE_COLUMNS)
+
+        def predict_proba_fn(X):
+            return predict_proba_from_spec(spec, X.values, FEATURE_COLUMNS)
+
+        coefficients = dict(zip(spec["feature_names"], spec["coefficients"]))
+        return model_version, predict_proba_fn, coefficients, "model_spec"
+
+    _warn_on_library_drift(model_version, library_versions)
     pipeline = pickle.loads(bytes(model_blob))
-    return model_version, pipeline
+
+    def predict_proba_fn(X):
+        return pipeline.predict_proba(X)[:, 1]
+
+    coefficients = dict(zip(FEATURE_COLUMNS, pipeline.named_steps["classifier"].coef_[0].tolist()))
+    return model_version, predict_proba_fn, coefficients, "model_blob (pickle)"
 
 
 def main():
@@ -76,7 +142,8 @@ def main():
     conn = get_connection()
     try:
         with conn.cursor() as cur:
-            model_version, pipeline = _load_latest_model(cur)
+            model_version, predict_proba_fn, coefficients, model_source = _load_latest_model(cur)
+        print(f"Scoring with {model_version} via {model_source}")
 
         with JobRun(conn, stage="ml_ranking", run_type="cron", triggered_by=args.triggered_by) as job:
             features = fetch_monthly_features(conn, score_date, months_back=1)
@@ -92,11 +159,7 @@ def main():
             features = features[features["month"] == latest_month].copy()
 
             X = features[FEATURE_COLUMNS]
-            p_outperform = pipeline.predict_proba(X)[:, 1]
-            features["p_outperform"] = p_outperform
-
-            classifier = pipeline.named_steps["classifier"]
-            coefficients = dict(zip(FEATURE_COLUMNS, classifier.coef_[0].tolist()))
+            features["p_outperform"] = predict_proba_fn(X)
 
             with conn:
                 with conn.cursor() as cur:

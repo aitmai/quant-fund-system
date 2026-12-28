@@ -56,7 +56,10 @@ sys.path.insert(0, ".")
 from dotenv import load_dotenv
 load_dotenv()
 
+import numpy as np
 import pandas as pd
+import scipy
+import sklearn
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -64,6 +67,7 @@ from sklearn.preprocessing import StandardScaler
 
 from src.db import get_connection
 from src.job_run import JobRun
+from src.scoring.model_spec import describe_spec, extract_spec
 from src.scoring.monthly_features import FEATURE_COLUMNS, build_monthly_dataset
 
 TRAINING_WINDOW_MONTHS = 36
@@ -117,6 +121,17 @@ def main():
             model_version = f"logreg-{as_of_date.isoformat()}-{uuid.uuid4().hex[:8]}"
             model_blob = pickle.dumps(pipeline)
 
+            # The readable copy. Extracted from the SAME fitted pipeline
+            # that was just pickled, so the two cannot describe different
+            # models -- see src/scoring/model_spec.py and
+            # migrations/007_ml_model_specification.sql.
+            model_spec = extract_spec(pipeline, FEATURE_COLUMNS)
+            library_versions = {
+                "scikit-learn": sklearn.__version__,
+                "numpy": np.__version__,
+                "scipy": scipy.__version__,
+            }
+
             with conn:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -125,8 +140,8 @@ def main():
                             (model_version, trained_at, model_type, retrain_mode, training_window_months,
                              feature_names, coefficients, intercept, training_row_count,
                              training_month_range_start, training_month_range_end, model_blob,
-                             run_type, run_id, notes)
-                        VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                             run_type, run_id, notes, model_spec, library_versions)
+                        VALUES (%s, NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         (
                             model_version, MODEL_TYPE, RETRAIN_MODE, TRAINING_WINDOW_MONTHS,
@@ -134,6 +149,7 @@ def main():
                             dataset["month"].min(), dataset["month"].max(), model_blob,
                             "manual", job.run_id,
                             f"train_accuracy={train_accuracy:.4f} positive_rate={positive_rate:.4f}",
+                            json.dumps(model_spec), json.dumps(library_versions),
                         ),
                     )
 
@@ -149,6 +165,10 @@ def main():
             print(f"  train accuracy: {train_accuracy:.4f}")
             print(f"  actual positive rate: {positive_rate:.4f}  (expect ~0.10, top-decile by construction)")
             print(f"  predicted positive rate: {predicted_positive_rate:.4f}")
+            print("  model as a specification (reproduces predict_proba without sklearn):")
+            for line in describe_spec(model_spec):
+                print(f"    {line}")
+            print(f"  trained with: {library_versions}")
             print(f"  coefficients: {coefficients}")
             print(f"  intercept: {intercept:.4f}")
     finally:
