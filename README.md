@@ -22,6 +22,7 @@ end to end.
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
 | `scripts/run_ingestion_cron.py` | Phase 1: daily price + fundamentals backfill/maintenance |
 | `scripts/run_factor_scoring_cron.py` | Phase 2: weekly factor scoring → `factor_scores` |
+| `scripts/run_factor_report.py` | Factor report card: how well each factor predicts on its own (read-only, runs without a database) |
 | `src/providers/` | Price providers (Tiingo, yfinance) behind a shared interface + automatic fallback; SEC EDGAR fundamentals client |
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
@@ -99,6 +100,19 @@ substituted as the stability component — a genuine proxy, not the same
 metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
+
+## Factor report card
+
+`python scripts/run_factor_report.py` tests each factor on its own: does a
+higher score come before a higher return, a better return for the risk
+taken, or a calmer ride? It needs no database or API key, uses the same
+factor functions as production, and stops short of the DESIGN.md §8.7
+holdout. Add `--from-db` to test all four stored factors.
+
+On S&P 500 prices from 2005 to 2024, volatility scores predicted future
+volatility very well, but neither low volatility nor momentum predicted
+raw returns. Method, full results and limits:
+[`docs/factor_report_card.md`](./docs/factor_report_card.md).
 
 ## Build sequence
 
