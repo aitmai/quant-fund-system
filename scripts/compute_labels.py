@@ -157,7 +157,8 @@ def compute_labels(conn, horizon: int = None) -> dict:
     # "outperform" is always relative to that week's peer group, never an
     # absolute return threshold.
     computable["percentile_rank"] = computable.groupby("score_date")["forward_return_pct"].rank(pct=True)
-    computable["outperform_label"] = (computable["percentile_rank"] >= TOP_DECILE_THRESHOLD).astype(int)
+    # Ranks start at 1. Including 9/10 would flag two of ten distinct returns.
+    computable["outperform_label"] = (computable["percentile_rank"] > TOP_DECILE_THRESHOLD).astype(int)
 
     _upsert_training_labels(conn, computable, horizon)
     return {"candidates": len(results_df), "labeled": len(computable), "not_yet_computable": not_yet_computable}
