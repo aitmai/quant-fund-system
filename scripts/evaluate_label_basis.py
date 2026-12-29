@@ -20,7 +20,14 @@ import requests
 import yfinance as yf
 from bs4 import BeautifulSoup
 
-from src.scoring.label_study import HORIZON, build_panel, summarise, walk_forward_scores, winner_rate_by_volatility
+from src.scoring.label_study import (
+    HORIZON,
+    build_panel,
+    label_difference,
+    summarise,
+    walk_forward_scores,
+    winner_rate_by_volatility,
+)
 from src.universe.index_sources import WIKIPEDIA_SP500_URL, _WIKIPEDIA_HEADERS
 
 START, END = "2010-01-01", "2024-12-31"
@@ -63,7 +70,7 @@ def format_table(table: pd.DataFrame) -> str:
         column: table[column].map(lambda v, p=not column.startswith("vol"): cell(v, p))
         for column in ("raw", "raw_net", "beta_adj", "beta_adj_net", "vol_adj", "vol_adj_net")
     })
-    for column in ("turnover", "overlap_volatility", "overlap_sector_volatility"):
+    for column in ("turnover", "overlap_volatility", "overlap_sector_volatility", "overlap_calmest"):
         shown[column] = table[column].map("{:.0%}".format)
     return shown.T.to_string()
 
@@ -92,9 +99,10 @@ def main():
         print(f"{days.nunique()} test months, {days.min().date()} to {days.max().date()}, "
               f"{len(scored) / days.nunique():.0f} stocks a month on average")
         print(format_table(table))
-        mean, error = table.loc["Model, adjusted label", "beta_adj_net"]
-        print(f"Adjusted label, beta-adjusted after costs: 95% range "
-              f"{(mean - 1.96 * error) * 100:+.2f}% to {(mean + 1.96 * error) * 100:+.2f}% a month")
+        for name, (mean, error) in (("Adjusted label", table.loc["Model, adjusted label", "beta_adj_net"]),
+                                    ("Adjusted minus current label", label_difference(scored, market))):
+            print(f"{name}, beta-adjusted after costs: {mean * 100:+.2f}% a month, 95% range "
+                  f"{(mean - 1.96 * error) * 100:+.2f}% to {(mean + 1.96 * error) * 100:+.2f}%")
         print("Winner rate by volatility fifth (1 = calmest):")
         print((winner_rate_by_volatility(scored) * 100).round(1).T.to_string())
     print("\nCompanies that have left the index are missing from both, so survivorship bias remains.")

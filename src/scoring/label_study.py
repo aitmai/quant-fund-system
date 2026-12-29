@@ -38,6 +38,9 @@ RULES FIXED IN ADVANCE
     stocks counted only from the day they joined the index.
   - Data stops at 2024-12-31. DESIGN.md §8.7 reserves the latest 1-2 years.
 
+ADDED AFTER SEEING THE FIRST RESULTS, as diagnostics only: the overlap with
+the calmest 10% of stocks, and the month-by-month difference between labels.
+
 LIMIT: companies that have left the index are still missing, so survivorship
 bias remains even in the headline result.
 """
@@ -158,6 +161,7 @@ def monthly_results(scored: pd.DataFrame, score: str) -> pd.DataFrame:
             "cost": cost.mean(),
             "vol_cost": (cost / scale[picks.index]).mean(),
             "turnover": is_new.mean(),
+            "overlap_calmest": picks["ticker"].isin(month.loc[top_decile(-month["volatility"]), "ticker"]).mean(),
             **overlap,
         })
     return pd.DataFrame(results).set_index("date")
@@ -193,8 +197,16 @@ def summarise(scored: pd.DataFrame, market: pd.Series) -> pd.DataFrame:
             "turnover": m["turnover"].iloc[1:].mean(),
             "overlap_volatility": m["overlap_volatility"].mean(),
             "overlap_sector_volatility": m["overlap_sector_volatility"].mean(),
+            "overlap_calmest": m["overlap_calmest"].mean(),
         }
     return pd.DataFrame(table).T
+
+
+def label_difference(scored: pd.DataFrame, market: pd.Series):
+    """Adjusted minus current label, month by month: beta-adjusted, after costs."""
+    adjusted, current = (monthly_results(scored, label) for label in ("adjusted", "current"))
+    net = (adjusted["raw"] - adjusted["cost"]) - (current["raw"] - current["cost"])
+    return mean_and_error(net, market.reindex(net.index))
 
 
 def winner_rate_by_volatility(scored: pd.DataFrame) -> pd.DataFrame:
