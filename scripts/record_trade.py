@@ -14,8 +14,8 @@ What it does, per trade:
      actually done).
   2. Updates `positions` (the current-state view derived FROM the
      ledger): a buy adds to quantity and recomputes a weighted-average
-     cost basis; a sell reduces quantity and, on the way to zero, writes
-     the realized gain/loss to `realized_pnl` and closes the position
+     cost basis (commission included); a sell reduces quantity and,
+     on the way to zero, writes the realized gain/loss to `realized_pnl` and closes the position
      out of `positions` entirely (not zeroed rows).
 
 KNOWN v1 LIMITATIONS (same pattern as Phase 9's addendum — explicit
@@ -87,15 +87,18 @@ def _get_position(cur, ticker: str, sleeve: str):
     return (float(quantity), float(avg_cost_basis), purchase_date)
 
 
-def _record_buy(cur, ticker, sleeve, quantity, price, trade_date):
+def _record_buy(cur, ticker, sleeve, quantity, price, trade_date, commission_fees):
     existing = _get_position(cur, ticker, sleeve)
+    # The buy commission is part of what the shares cost. Cash already pays it
+    # (compute_portfolio_snapshot.py), so leaving it out here overstates P&L.
+    cost = quantity * price + commission_fees
     if existing:
         old_qty, old_avg_cost, purchase_date = existing
         new_qty = old_qty + quantity
-        new_avg_cost = ((old_qty * old_avg_cost) + (quantity * price)) / new_qty
+        new_avg_cost = ((old_qty * old_avg_cost) + cost) / new_qty
     else:
         new_qty = quantity
-        new_avg_cost = price
+        new_avg_cost = cost / quantity
         purchase_date = trade_date
 
     market_value = new_qty * price
@@ -203,7 +206,7 @@ def main():
                     )
 
                     if args.side == "buy":
-                        _record_buy(cur, ticker, args.sleeve, args.quantity, args.price, trade_date)
+                        _record_buy(cur, ticker, args.sleeve, args.quantity, args.price, trade_date, args.commission)
                         job.note(f"bought {args.quantity} {ticker} ({args.sleeve}) @ {args.price}")
                     else:
                         realized = _record_sell(
