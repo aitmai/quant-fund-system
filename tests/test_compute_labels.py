@@ -92,6 +92,7 @@ class TestComputeLabels(unittest.TestCase):
         self.assertEqual(summary, {"candidates": 0, "labeled": 0, "not_yet_computable": 0})
         mock_fetch_prices.assert_not_called()
 
+    @patch.object(compute_labels, "TOP_DECILE_THRESHOLD", 0.90)
     @patch("src.scoring.compute_labels._upsert_training_labels")
     @patch("src.scoring.compute_labels._fetch_price_history_for_labeling")
     def test_top_decile_label_is_relative_to_that_score_dates_cohort_not_global(
@@ -118,6 +119,8 @@ class TestComputeLabels(unittest.TestCase):
         self.assertEqual(summary["not_yet_computable"], 0)
 
         upserted_df = mock_upsert.call_args[0][1]
+        # Checking only the extremes misses the extra positive at rank 9/10.
+        self.assertEqual(upserted_df["outperform_label"].sum(), 1)
         top_performer = upserted_df[upserted_df["ticker"] == "T9"].iloc[0]  # 10% return, the best
         self.assertEqual(top_performer["outperform_label"], 1)
         worst_performer = upserted_df[upserted_df["ticker"] == "T0"].iloc[0]  # 1% return, the worst

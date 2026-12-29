@@ -107,10 +107,11 @@ def fetch_monthly_labels(conn, as_of_date: date, months_back: Optional[int] = No
         return df
 
     # Cross-sectional top-decile rank WITHIN each month, across tickers.
+    # As in weekly scoring, exclude an average rank exactly at the cutoff.
     df["outperform_label"] = (
         df.groupby("month")["forward_return_pct"]
         .rank(pct=True, method="average")
-        .ge(MONTHLY_TOP_DECILE_THRESHOLD)
+        .gt(MONTHLY_TOP_DECILE_THRESHOLD)
         .astype(int)
     )
     return df
