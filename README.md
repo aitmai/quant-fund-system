@@ -21,7 +21,7 @@ end to end.
 | `scripts/run_universe_sync.py` | Phase 1: index constituent diffing (S&P 500 / Russell 1000) → `universe` |
 | `scripts/upload_manual_tickers.py` | Phase 1: manual ticker list upload → `universe` |
 | `scripts/run_ingestion_cron.py` | Phase 1: daily price + fundamentals backfill/maintenance |
-| `scripts/run_factor_scoring_cron.py` | Phase 2: weekly factor scoring → `factor_scores` |
+| `scripts/run_factor_scoring_cron.py` | Daily sector-relative factor scoring → `factor_scores` |
 | `src/providers/` | Price providers (Tiingo, yfinance) behind a shared interface + automatic fallback; SEC EDGAR fundamentals client |
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
@@ -31,7 +31,7 @@ end to end.
 | `.github/workflows/price_ingestion_cron.yml` | Daily price ingestion cron (scheduled — validated, provider fallback + request pacing in place) |
 | `.github/workflows/fundamentals_ingestion_cron.yml` | Fundamentals ingestion cron (manual-trigger-only until the SEC EDGAR provider is validated live) |
 | `.github/workflows/universe_sync.yml` | Monthly universe reconciliation cron |
-| `.github/workflows/factor_scoring_cron.yml` | Weekly factor scoring cron (manual-trigger-only until validated live) |
+| `.github/workflows/factor_scoring_cron.yml` | Daily factor scoring after the US close |
 | `requirements.txt` | Pinned exact versions (fix #6 — reproducibility across a multi-week backtest) |
 | `.env.example` | Every environment variable this system needs |
 | `SETUP.md` | Step-by-step Phase 0 + Phase 1 instructions |
@@ -100,12 +100,108 @@ metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
 
-## Build sequence
+## Daily ranking
 
-This scaffold covers **Phase 0, Phase 1, and Phase 2** (DESIGN.md §13). Phases 3–11 —
-the rest of the 6-stage pipeline, exit rules, trade tracking, the GUI, the
-hedge sleeve, and the backtest engine — are built incrementally on top of
-this, each with its own milestone before moving to the next.
+Set `DATABASE_URL` in `.env` and apply the migrations below. Add tickers with
+sector information and provide a CIK for SEC ingestion. For a full 36-month
+training window allow extra history for the previous signal and 252-session
+momentum warmup. Set `PRICE_BACKFILL_YEARS=5` before a fresh backfill and
+allow more time for older backtests. New symbols may have shorter histories.
+
+```sh
+python scripts/run_ingestion_cron.py --manual
+python scripts/run_factor_scoring_cron.py --manual
+python scripts/run_ml_ranking_cron.py
+```
+
+[Pipeline](http://localhost:5000/pipeline) can also run the last two steps.
+Each ranking recomputes and saves its own factor snapshot. Ranking, model
+archiving and backtests share the same feature and rolling training code.
+No weekly score backfill or precomputed labels are required. The optional
+`scripts/train_ml_ranking_model.py` archives the fit for inspection.
+
+The default date is the last closed XNYS session, including early closes.
+An explicit score date must be a closed session. Price ingestion checks
+the actual closing quote before marking a symbol complete. The pipeline
+shows the label cutoff, factor counts and reasons for unranked symbols.
+Momentum compares the closes 21 and 252 sessions ago. Low volatility uses
+60 daily returns. Sector normalization needs at least two valid values.
+A symbol with no eligible factors today receives no rank. Partial inputs
+use training-set medians after monthly aggregation.
+
+## Local daily backtests
+
+Install the dependencies in `requirements.txt` and apply the numbered SQL
+migrations through [010](migrations/010_research_audit.sql) to the project's
+PostgreSQL database. Start `python app.py`, then open [Strategies](http://localhost:5000/strategies)
+or [Backtest](http://localhost:5000/backtest). The form runs the simulation
+on submission. No separate task worker or pre-trained model is required.
+
+The strategy list provides **New strategy**, **Edit**, **Use in backtest**
+and a link to the latest completed report. Saving returns to the list.
+All strategies are editable. The initial strategy buys the highest-ranked stock from the previous US
+trading session at the next open and exits at the close. Custom strategies
+have one literal name and separate Chinese and English descriptions. Editing
+a strategy leaves previous runs' settings and descriptions intact.
+
+Select the previous session's ML rank or require the same stock at that
+rank on both preceding sessions. Choose an allocation, a minimum probability
+and an optional 20-session trend filter. Ties use ticker order.
+Without the requested rank on the immediately preceding exchange session,
+the simulator cannot open a position, including at the close. Planned
+exits still execute. Daily rankings are recomputed for each run and do
+not depend on the Pipeline page's saved factor or ML ranking dates.
+
+Entry and exit independently use the session open or close. Day 0 is the
+entry date and only supports buying at the open and selling at the close.
+Day 1 is the next exchange session. Only one position can be open. An exit
+at the open permits a new entry at that day's close. Other signals during
+the holding period are ignored. A missing entry price skips the order.
+A missing exit or valuation price stops the run. Unfinished positions are
+marked at the final close and excluded from the win rate. The simulation
+uses whole shares. Default assumptions are 0.11 bps in fees per side,
+a zero minimum per order, 1 bp adverse slippage per side and an entry cap
+of 1% of the preceding session's volume. The form offers zero, base and
+stress cost scenarios and accepts custom inputs. These are simulation
+assumptions. Orders use the prior close to set requested shares. Cash at
+execution may further reduce the fill. Exits liquidate the full position.
+
+Each run computes daily sector-relative factors from local prices and dated
+filings. The four-factor version uses reports filed before the signal day
+and excludes placeholder filing dates equal to period ends. Inference uses
+month-to-date means. Before each month, logistic regression trains on
+12 or more complete sample months within a trailing 36-month window.
+Every training month's final 21-session forward return must already have
+matured. The target is the top decile of monthly mean forward returns.
+The target stays fixed even when a strategy uses a different holding period.
+
+The simulator writes only to `backtest_*` tables. Click a signal date to
+see that day's factors, ranking and final training outcome date. Existing
+legacy queue records have no strategy and remain read-only. Each new run
+uses today's active universe and sectors across the simulation, so results
+are subject to survivorship bias and historical data revisions. This is
+a local research tool for small universes. It does not reconstruct
+historical membership, simulate an order book, or separately account for
+dividends, splits and taxes.
+
+## Tests and coverage
+
+Use Python 3.12 and install `requirements.txt` and `coverage==7.18.1`.
+For the database tests, set `RESEARCH_TEST_DSN` to a PostgreSQL test
+database with permission to create temporary tables. Each test class
+applies the migrations in its connection's temporary schema. Tests that
+require PostgreSQL are skipped when this variable is absent.
+
+```sh
+python -m coverage run --branch --source=src,scripts -m unittest discover -s tests -v
+python -m coverage report --precision=2
+python -m coverage html
+```
+
+The [research workflow](.github/workflows/research-tests.yml) runs these
+tests with an isolated PostgreSQL service. It checks combined line and
+branch coverage of at least 80% overall, 90% for `src` and 95% for the backtest engine,
+market loader, rolling model and daily factor and ranking jobs.
 
 ## Security notes (this repo is public)
 

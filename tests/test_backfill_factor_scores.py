@@ -51,6 +51,18 @@ class TestAlreadyBackfilledDates(unittest.TestCase):
 
 
 class TestRunBackfill(unittest.TestCase):
+    def test_cli_omits_holidays_completed_dates_and_unclosed_sessions(self):
+        script = backfill_factor_scores
+        with patch.object(script, "get_connection") as connect, \
+                patch.object(script, "closed_session", return_value=date(2026, 1, 23)), \
+                patch.object(script, "already_backfilled_dates", return_value={date(2026, 1, 5)}), \
+                patch.object(script, "run_backfill", return_value={"processed": 1, "failed": 0}) as run, \
+                patch.object(sys, "argv", ["backfill", "--start", "2026-01-01", "--end", "2026-01-30"]):
+            self.assertEqual(script.main(), 0)
+            run.assert_called_once_with(connect.return_value, [date(2026, 1, 12)])
+            connect.return_value.close.assert_called_once()
+
+
     @patch("backfill_factor_scores.JobRun")
     @patch("backfill_factor_scores.run_factor_scoring")
     def test_one_bad_date_does_not_abort_the_whole_backfill(self, mock_rfs, mock_jobrun_cls):

@@ -1,116 +1,58 @@
-"""
-Factor scoring orchestrator (DESIGN.md §3 Stage 2, §7 cron summary).
+"""Persist one shared point-in-time factor snapshot with coverage diagnostics."""
+import pandas as pd
+from psycopg2.extras import RealDictCursor
 
-Ties together the bulk-fetch layer (data_fetch.py), the price-based
-factors (momentum_lowvol.py), the fundamentals-based factors
-(quality_value.py), and sector-relative z-scoring (zscore.py) into the
-weekly job that populates `factor_scores`.
+from src.scoring.market import closed_session, load_market
+from src.scoring.monthly_features import FEATURE_COLUMNS
+from src.scoring.point_in_time import daily_factors
+from src.scoring.momentum_lowvol import LOWVOL_WINDOW_TRADING_DAYS, MOMENTUM_LOOKBACK_TRADING_DAYS
 
-Design calls locked in 2026-07-13 (not specified in DESIGN.md itself):
-  - Z-scoring is SECTOR-RELATIVE, not universe-wide.
-  - Missing data EXCLUDES a ticker from that specific factor (NULL),
-    never imputes a neutral/zero score.
-  - Every run prints how many active tickers are missing each factor,
-    against the total active universe — not buried in a warning, front
-    and center in the summary every single run.
 
-OPEN QUESTION, flagged rather than silently decided: `factor_scores.decile_rank`
-is a single column, but DESIGN.md's fix #5 explicitly removed the
-fixed-weight composite score this table was presumably designed around
-(Stage 3's ML model does the weighting/ranking now, not Stage 2). What
-"decile" would even mean here without a composite isn't specified
-anywhere — left NULL for now rather than inventing a meaning. If you want
-a specific per-factor decile (e.g. momentum decile, quality decile),
-that's a schema change (4 columns, not 1) worth deciding explicitly.
-"""
-
-import sys
-from datetime import date
-from typing import Dict
-
-from . import data_fetch
-from .momentum_lowvol import compute_momentum_and_lowvol
-from .quality_value import QUALITY_SUB_METRICS, VALUE_SUB_METRICS, compute_quality_value_raw
-from .zscore import average_available_zscores, sector_zscore
+def snapshot(frame, tickers, day):
+    """Keep the entire active universe visible, including symbols with no valid bar."""
+    data = frame.loc[frame.day == pd.Timestamp(day)].set_index("ticker")
+    for ticker in tickers:
+        values = data.loc[ticker] if ticker in data.index else {}
+        yield (ticker, day, *(None if pd.isna(values.get(k)) else float(values[k]) for k in FEATURE_COLUMNS))
 
 
 def run(conn, job=None, score_date=None) -> dict:
-    score_date = score_date or date.today()
-
-    universe_df = data_fetch.fetch_active_universe(conn)
-    total_active = len(universe_df)
-    sector_map: Dict[str, str] = dict(zip(universe_df["ticker"], universe_df["sector"]))
-
-    if total_active == 0:
-        msg = "Factor scoring skipped: no active tickers in universe."
-        print(msg, file=sys.stderr)
-        if job:
-            job.note(msg)
-        return {"total_active": 0, "scored": 0}
-
-    price_panel = data_fetch.fetch_price_panel(conn, as_of=score_date)
-    fundamentals_panel = data_fetch.fetch_latest_fundamentals(conn, as_of=score_date)
-
-    momentum_raw, lowvol_raw, momentum_skipped, lowvol_skipped = compute_momentum_and_lowvol(price_panel)
-    quality_sub_raw, value_sub_raw = compute_quality_value_raw(fundamentals_panel)
-
-    momentum_z = sector_zscore(momentum_raw, sector_map)
-    lowvol_z = sector_zscore(lowvol_raw, sector_map)
-
-    quality_sub_z = {name: sector_zscore(quality_sub_raw[name], sector_map) for name in QUALITY_SUB_METRICS}
-    value_sub_z = {name: sector_zscore(value_sub_raw[name], sector_map) for name in VALUE_SUB_METRICS}
-
-    quality_z = average_available_zscores(list(quality_sub_z.values()))
-    value_z = average_available_zscores(list(value_sub_z.values()))
-
-    all_tickers = set(universe_df["ticker"])
-    rows = []
-    for ticker in all_tickers:
-        rows.append(
-            (
-                ticker,
-                score_date,
-                momentum_z.get(ticker),
-                quality_z.get(ticker),
-                value_z.get(ticker),
-                lowvol_z.get(ticker),
-            )
-        )
-
+    day = closed_session(score_date)
     run_type = job.run_type if job else "manual"
-    run_id = job.run_id if job else f"factor_scoring-manual-{score_date.isoformat()}"
-    _upsert_factor_scores(conn, rows, run_type, run_id)
-
+    run_id = job.run_id if job else f"factor_scoring-manual-{day}"
+    with conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
+        cur.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        cur.execute("SELECT EXISTS (SELECT FROM universe WHERE is_active) AS active")
+        if not cur.fetchone()["active"]:
+            return {"total_active": 0, "scored": 0}
+        market = load_market(cur, day, day)
+        factors, px = daily_factors(market.bars, market.filings, market.calendar)
+        rows = list(snapshot(factors, market.sectors, day))
+        save_factors(cur, rows, run_type, run_id)
+    history = px.notna().sum().reindex(market.sectors, fill_value=0)
+    populated = [{r[0] for r in rows if r[i] is not None} for i in range(2, 6)]
     summary = _build_diagnostic_summary(
-        total_active, momentum_z, lowvol_z, quality_z, value_z,
-        momentum_skipped, lowvol_skipped,
+        len(rows), populated[0], populated[3], populated[1], populated[2],
+        history[history <= MOMENTUM_LOOKBACK_TRADING_DAYS], history[history <= LOWVOL_WINDOW_TRADING_DAYS],
     )
     _print_diagnostics(summary)
     if job:
-        job.note(
-            f"scored={summary['scored_at_least_one']}/{total_active} active tickers; "
-            f"momentum={summary['momentum']['populated']}/{total_active}, "
-            f"lowvol={summary['lowvol']['populated']}/{total_active}, "
-            f"quality={summary['quality']['populated']}/{total_active}, "
-            f"value={summary['value']['populated']}/{total_active}"
-        )
+        job.note(f"{day}: scored={summary['scored_at_least_one']}/{len(rows)}")
     return summary
 
 
-def _upsert_factor_scores(conn, rows, run_type: str, run_id: str):
-    with conn:
-        with conn.cursor() as cur:
-            cur.executemany(
-                """
-                INSERT INTO factor_scores
-                    (ticker, score_date, momentum_z, quality_z, value_z, lowvol_z, run_type, run_id)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                ON CONFLICT (ticker, score_date, run_id) DO UPDATE SET
-                    momentum_z = EXCLUDED.momentum_z, quality_z = EXCLUDED.quality_z,
-                    value_z = EXCLUDED.value_z, lowvol_z = EXCLUDED.lowvol_z
-                """,
-                [(t, d, m, q, v, lv, run_type, run_id) for (t, d, m, q, v, lv) in rows],
-            )
+def save_factors(cur, rows, run_type, run_id):
+    cur.executemany(
+        """
+        INSERT INTO factor_scores
+            (ticker, score_date, momentum_z, quality_z, value_z, lowvol_z, run_type, run_id)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (ticker, score_date, run_id) DO UPDATE SET
+            momentum_z = EXCLUDED.momentum_z, quality_z = EXCLUDED.quality_z,
+            value_z = EXCLUDED.value_z, lowvol_z = EXCLUDED.lowvol_z
+        """,
+        [(*row, run_type, run_id) for row in rows],
+    )
 
 
 def _build_diagnostic_summary(total_active, momentum_z, lowvol_z, quality_z, value_z, momentum_skipped, lowvol_skipped) -> dict:

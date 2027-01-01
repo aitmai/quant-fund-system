@@ -8,6 +8,7 @@ manual testing against real Supabase, same as every other script here).
 import os
 import unittest
 from datetime import date, datetime
+from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
 os.environ.setdefault("DATABASE_URL", "postgresql://fake:fake@localhost/fake")
@@ -34,11 +35,12 @@ FIXTURES = {
     "get_ingestion_progress": [
         {"data_type": "price", "daily_budget": 400, "complete_count": 49, "total_count": 503, "remaining": 454, "days_remaining": 2},
     ],
-    "get_universe": [{"ticker": "AAPL", "company_name": "Apple Inc.", "sector": "Technology", "market_cap": 3_000_000_000_000, "source": "auto"}],
+    "get_universe": [{"ticker": "AAPL", "company_name": "Apple Inc.", "sector": "Technology", "market_cap": Decimal("3000000000000"), "source": "auto"}],
     "get_universe_sectors": ["Technology"],
     "get_recent_universe_changes": [{"change_date": date(2026, 7, 10), "ticker": "AAPL", "change_type": "added", "source_index": "sp500", "detected_by": "cron"}],
     "get_pipeline_runs": [{"run_id": "factor_scoring-abc123", "stage": "factor_scoring", "run_type": "manual", "status": "complete", "start_time": datetime(2026, 7, 14, 9, 0), "error_message": None}],
     "get_latest_factor_scores": [{"ticker": "AAPL", "score_date": date(2026, 7, 14), "momentum_z": 1.5, "quality_z": 0.8, "value_z": -0.3, "lowvol_z": 0.1}],
+    "get_latest_ml_rankings": [],
     "get_positions": [],
     "get_trades": [],
     "get_signal_vs_execution": [],
@@ -48,6 +50,9 @@ FIXTURES = {
     "get_hedge_history": [],
     "get_portfolio_risk_history": [],
     "get_backtest_runs": [],
+    "get_strategies": [{"id": "a", "name": "Open test", "description_zh": "第一只股票", "description_en": "First stock",
+                        "pick_rank": 1, "allocation_pct": 100, "min_probability_pct": 0, "trend_filter": False}],
+    "get_history_range": {"first": date(2023, 1, 3), "last": date(2026, 12, 31), "tickers": 20},
     "get_backtest_experiment_log": [],
 }
 
@@ -98,7 +103,7 @@ class TestGuiRoutesRender(unittest.TestCase):
         routes = [
             "/", "/returns", "/universe", "/universe?sector=Technology", "/pipeline",
             "/positions", "/positions?sleeve=long", "/exit-signals", "/hedge",
-            "/portfolio-risk", "/backtest",
+            "/portfolio-risk", "/backtest", "/strategies",
         ]
         for route in routes:
             with self.subTest(route=route):
@@ -114,6 +119,28 @@ class TestGuiRoutesRender(unittest.TestCase):
             for tab in tabs:
                 with self.subTest(route=route, tab=tab):
                     self.assertIn(tab, body)
+
+    def test_universe_formats_postgres_numeric_market_cap(self):
+        body = self.client.get("/universe").get_data(as_text=True)
+        self.assertIn("$3000.0B", body)
+
+    def test_latest_ranking_marks_imputed_inputs_and_preserves_ties(self):
+        self.assertNotIn('id="ml-rankings"', self.client.get("/pipeline").get_data(as_text=True))
+        rows = [
+            dict(rank=1, score_date=date(2026, 12, 31), model_version="test-model",
+                 ticker=ticker, p_outperform=Decimal("0.1234"), available=count)
+            for ticker, count in [("ABC", 3), ("XYZ", 0)]
+        ]
+        with patch("src.gui.queries.get_latest_ml_rankings", return_value=rows):
+            for lang, marker in [("en", "All inputs imputed"), ("zh-CN", "全部因子由中位数填补")]:
+                with self.subTest(lang=lang):
+                    body = self.client.get("/pipeline", headers={"Accept-Language": lang}).get_data(as_text=True)
+                    self.assertIn('href="#ml-rankings"', body)
+                    self.assertIn("test-model", body)
+                    self.assertEqual(body.count("12.34%"), 2)
+                    self.assertEqual(body.count('<td class="mono">1</td>'), 2)
+                    self.assertIn("3 / 4", body)
+                    self.assertIn(marker, body)
 
     def test_insufficient_history_shown_not_fabricated(self):
         body = self.client.get("/returns").get_data(as_text=True)
@@ -155,7 +182,6 @@ class TestGuiWriteActions(unittest.TestCase):
             patch.object(q, "add_manual_ticker", _record_add),
             patch.object(q, "prioritize_ticker", lambda *a, **kw: None),
             patch.object(q, "force_refresh_ticker", lambda *a, **kw: None),
-            patch.object(q, "queue_backtest_run", lambda *a, **kw: "bt-testid1234"),
             patch.object(rfs, "run", lambda conn, job=None, score_date=None: {"total_active": 503}),
             patch.object(jr.JobRun, "__enter__", lambda self: self),
             patch.object(jr.JobRun, "__exit__", lambda self, *a: False),
@@ -181,14 +207,93 @@ class TestGuiWriteActions(unittest.TestCase):
         resp = self.client.post("/pipeline/run-factor-scoring", follow_redirects=True)
         self.assertEqual(resp.status_code, 200)
 
-    def test_queue_backtest_valid_dates(self):
+    def test_ml_ranking_post_redirects_and_records_gui_trigger(self):
+        from src.scoring.ml_ranking import RankingResult
+        url = "/pipeline/run-ml-ranking"
+        self.assertEqual(self.client.get(url).status_code, 405)
+        self.assertIn(f'action="{url}"', self.client.get("/pipeline").get_data(as_text=True))
+        result = RankingResult("model1", date(2026, 12, 1), [("ABC", 0.12)], date(2026, 12, 31), date(2026, 11, 25))
+        with patch("src.scoring.ml_ranking.run", return_value=result) as run:
+            response = self.client.post(url)
+            self.assertEqual(response.status_code, 303)
+            self.assertEqual(response.location, "/pipeline")
+            self.assertIn("model1", self.client.get(response.location).get_data(as_text=True))
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs, {"run_type": "manual", "triggered_by": "gui"})
+
+    def test_ml_ranking_missing_prices_and_unexpected_error(self):
+        from src.scoring.ml_ranking import RankingUnavailable
+        url = "/pipeline/run-ml-ranking"
+        missing = RankingUnavailable("Missing prices for the requested session. Refresh local data first.")
+        with patch("src.scoring.ml_ranking.run", side_effect=missing):
+            response = self.client.post(url, headers={"Accept-Language": "zh-CN"}, follow_redirects=True)
+            self.assertIn("缺少目标交易日的行情", response.get_data(as_text=True))
+        with patch("src.scoring.ml_ranking.run", side_effect=ValueError("internal details")), \
+                self.assertLogs(self.client.application.logger, level="ERROR"):
+            response = self.client.post(url, follow_redirects=True)
+            self.assertIn(b"ML ranking failed", response.data)
+            self.assertNotIn(b"internal details", response.data)
+
+    def test_legacy_submission_cannot_create_a_strategy_free_run(self):
         resp = self.client.post(
             "/backtest/queue",
             data={"run_name": "test", "start_date": "2020-01-01", "end_date": "2022-12-31"},
             follow_redirects=True,
         )
         self.assertEqual(resp.status_code, 200)
-        self.assertIn(b"Queued bt-testid1234", resp.data)
+        self.assertIn(b"Select a strategy first.", resp.data)
+
+    def test_backtest_run_uses_selected_strategy_and_redirects_to_results(self):
+        with patch("src.backtest.service.execute", return_value="bt-123") as execute:
+            resp = self.client.post("/backtest/run", data={
+                "strategy_id": "a", "start_date": "2025-02-03", "end_date": "2026-01-23",
+                "factors": "price", "capital": "5000", "fee_bps": "1.5"})
+        self.assertEqual(resp.status_code, 303)
+        self.assertEqual(resp.location, "/backtest/bt-123")
+        settings = execute.call_args.args[1]
+        self.assertEqual(settings.strategy_id, "a")
+        self.assertTrue(settings.price_only)
+        self.assertEqual(settings.fee_bps, Decimal("1.5"))
+
+    def test_strategy_list_separate_from_create_form(self):
+        body = self.client.get("/strategies").get_data(as_text=True)
+        self.assertNotIn('id="strategy-form"', body)
+        self.assertIn('href="/strategies/new"', body)
+        self.assertIn('href="/strategies/a/edit"', body)
+        self.assertIn('href="/backtest?strategy=a"', body)
+        new = self.client.get("/strategies/new").get_data(as_text=True)
+        self.assertIn('id="strategy-form"', new)
+        self.assertIn('href="/strategies">Cancel', new)
+        self.assertNotIn("Open test", new)
+        with patch("src.backtest.service.create_strategy", return_value="st-new") as save:
+            response = self.client.post("/strategies/new", data={
+                "name": "A", "description_zh": "介绍", "description_en": "B"})
+        self.assertIsNone(save.call_args.kwargs["edit_id"])
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.location, "/strategies#strategy-st-new")
+
+    def test_edit_initial_strategy_reuses_id_and_preserves_history_link(self):
+        original = dict(FIXTURES["get_strategies"][0], id="prior-top1", latest_run="bt-history")
+        path = "/strategies/prior-top1/edit"
+        with patch("src.gui.queries.get_strategies", return_value=[original]), \
+                patch("src.gui.queries.get_strategy", return_value=original), \
+                patch("src.backtest.service.create_strategy", return_value=original["id"]) as save:
+            body = self.client.get("/strategies").get_data(as_text=True)
+            self.assertIn(f'href="{path}"', body)
+            self.assertIn('href="/backtest/bt-history"', body)
+            form = self.client.get(path).get_data(as_text=True)
+            self.assertIn('value="Open test"', form)
+            self.assertIn(f'action="{path}"', form)
+            response = self.client.post(path, data={"name": "New name", "holding_days": "2"})
+            self.assertEqual(response.location, "/strategies#strategy-prior-top1")
+            self.assertEqual(save.call_args.kwargs["edit_id"], "prior-top1")
+            self.assertEqual(save.call_args.args[1]["holding_days"], "2")
+
+    def test_unknown_edit_cannot_create(self):
+        with patch("src.gui.queries.get_strategy", return_value=None), \
+                patch("src.backtest.service.create_strategy") as save:
+            self.assertEqual(self.client.post("/strategies/missing/edit").status_code, 404)
+            save.assert_not_called()
 
     def test_queue_backtest_invalid_date_shows_error_not_500(self):
         resp = self.client.post(

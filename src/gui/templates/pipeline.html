@@ -1,42 +1,81 @@
 {% extends "base.html" %}
-{% block title %}Pipeline Runner · Quant Fund System{% endblock %}
+{% block title %}{{ _("Pipeline Runner") }} · {{ _("Quant Fund System") }}{% endblock %}
 {% block content %}
 
-<div class="page-header"><h1>Pipeline Runner</h1></div>
+<div class="page-header"><h1>{{ _("Pipeline Runner") }}</h1></div>
 
 <div class="section card">
-  <h2>Stages</h2>
+  <h2>{{ _("Stages") }}</h2>
   <div class="table-wrap">
     <table>
-      <tr><th>Stage</th><th>Status</th><th>Last run</th><th>Triggered by</th><th></th></tr>
+      <tr><th>{{ _("Stage") }}</th><th>{{ _("Status") }}</th><th>{{ _("Last run") }}</th><th>{{ _("Triggered by") }}</th><th></th></tr>
       {% for s in stages %}
         <tr>
-          <td>{{ s.label }}</td>
-          <td><span class="pill status-{{ s.status }}"><span class="pill-dot"></span>{{ s.status }}</span></td>
-          <td class="mono">{{ s.row.start_time.strftime('%Y-%m-%d %H:%M UTC') if s.row and s.row.start_time else "never" }}</td>
+          <td>{{ _(s.label) }}</td>
+          <td><span class="pill status-{{ s.status }}"><span class="pill-dot"></span>{{ s.status|ui }}</span></td>
+          <td class="mono">{{ s.row.start_time.strftime('%Y-%m-%d %H:%M UTC') if s.row and s.row.start_time else _("never") }}</td>
           <td>{{ s.row.triggered_by if s.row else "—" }}</td>
           <td>
             {% if s.stage == "factor_scoring" %}
               <form method="post" action="{{ url_for('gui.pipeline_run_factor_scoring') }}">
-                <button class="btn btn-sm btn-primary" type="submit">Run now</button>
+                <button class="btn btn-sm btn-primary" type="submit">{{ _("Run now") }}</button>
+              </form>
+            {% elif s.stage == "ml_ranking" %}
+              <form method="post" action="{{ url_for('gui.pipeline_run_ml_ranking') }}"
+                    onsubmit="this.querySelector('button').disabled = true; this.querySelector('button').textContent = this.dataset.running"
+                    data-running="{{ _('Ranking…') }}">
+                <button class="btn btn-sm btn-primary" type="submit">{{ _("Run now") }}</button>
+                {% if rankings %}<a class="btn btn-sm" href="#ml-rankings">{{ _("View rankings") }}</a>{% endif %}
               </form>
             {% else %}
-              <button class="btn btn-sm" disabled title="Enables once this phase's cron script exists">Run now<span class="badge-not-enabled">Phase pending</span></button>
+              <button class="btn btn-sm" disabled title="{{ _("Enables once this phase's cron script exists") }}">{{ _("Run now") }}<span class="badge-not-enabled">{{ _("Phase pending") }}</span></button>
             {% endif %}
           </td>
         </tr>
       {% endfor %}
     </table>
   </div>
-  <div class="hint">Factor scoring runs synchronously here since it's fast; ingestion and future stages stay cron/CLI-triggered to avoid racing shared budget state or hitting request timeouts.</div>
+  <div class="hint">{{ _("Ranking recomputes all four factors and the rolling model for the last closed US session. Previous runs are retained.") }}</div>
 </div>
 
+{% if rankings %}
+<div class="section card" id="ml-rankings">
+  <h2>{{ _("Latest ML rankings") }}</h2>
+  <p class="mono">{{ _("Score date") }} {{ rankings[0].score_date }} · {% if rankings[0].label_end %}{{ _("Last realized training outcome") }} {{ rankings[0].label_end }}{% else %}{{ _("Legacy ranking. Run again to verify the cutoff.") }}{% endif %} · {{ rankings[0].model_version }}</p>
+  {% set info = rankings[0].scoring_info %}
+  {% if info %}
+    <p>{{ _("Ranked stocks") }} {{ rankings|length }} / {{ info.tickers }}</p>
+    {% if info.excluded %}<p class="bt-note">{{ _("Excluded") }} · {% for symbol, reason in info.excluded.items() %}{{ symbol }} ({{ reason|ui }}){% if not loop.last %} · {% endif %}{% endfor %}</p>{% endif %}
+    <p class="bt-note">{{ _("Missing closes") }} {{ info.missing_closes }} · {{ _("Ignored filings with invalid dates") }} {{ info.invalid_filings }}</p>
+  {% endif %}
+  <p>{{ _("The model estimates the chance of ranking in the top 10% by relative return. A high rank can still mean a loss.") }}</p>
+  <div class="table-wrap">
+    <table>
+      <tr><th>{{ _("Rank") }}</th><th>{{ _("Ticker") }}</th><th>{{ _("Top 10% probability") }}</th><th>{{ _("Available factors") }}</th></tr>
+      {% for r in rankings %}
+        <tr>
+          <td class="mono">{{ r.rank }}</td>
+          <td class="mono">{{ r.ticker }}</td>
+          <td class="mono">{{ "%.2f%%"|format(r.p_outperform * 100) }}</td>
+          <td>
+            {% if r.available is none %}—
+            {% elif r.available == 0 %}<span class="pill status-queued">{{ _("All inputs imputed") }}</span>
+            {% else %}{{ r.available }} / 4{% endif %}
+          </td>
+        </tr>
+      {% endfor %}
+    </table>
+  </div>
+  <div class="hint">{{ _("The model uses month-to-date averages. Missing inputs use training medians. Stocks with no usable factors that day are excluded.") }}</div>
+</div>
+{% endif %}
+
 <div class="section card">
-  <h2>Latest factor scores</h2>
+  <h2>{{ _("Latest factor scores") }}</h2>
   {% if latest_scores %}
     <div class="table-wrap">
       <table>
-        <tr><th>Ticker</th><th>Score date</th><th>Momentum z</th><th>Quality z</th><th>Value z</th><th>Low-vol z</th></tr>
+        <tr><th>{{ _("Ticker") }}</th><th>{{ _("Score date") }}</th><th>{{ _("Momentum z") }}</th><th>{{ _("Quality z") }}</th><th>{{ _("Value z") }}</th><th>{{ _("Low-vol z") }}</th></tr>
         {% for f in latest_scores %}
           <tr>
             <td class="mono">{{ f.ticker }}</td>
@@ -50,22 +89,22 @@
       </table>
     </div>
   {% else %}
-    <div class="empty-state"><div class="empty-title">No factor scores yet</div><div class="empty-detail">Run factor scoring above once price/fundamentals coverage is healthy.</div></div>
+    <div class="empty-state"><div class="empty-title">{{ _("No factor scores yet") }}</div><div class="empty-detail">{{ _("Run factor scoring above once price/fundamentals coverage is healthy.") }}</div></div>
   {% endif %}
 </div>
 
 <div class="section card">
-  <h2>Run history</h2>
+  <h2>{{ _("Run history") }}</h2>
   {% if runs %}
     <div class="table-wrap">
       <table>
-        <tr><th>Run ID</th><th>Stage</th><th>Type</th><th>Status</th><th>Start</th><th>Error</th></tr>
+        <tr><th>{{ _("Run ID") }}</th><th>{{ _("Stage") }}</th><th>{{ _("Type") }}</th><th>{{ _("Status") }}</th><th>{{ _("Start") }}</th><th>{{ _("Error") }}</th></tr>
         {% for r in runs %}
           <tr>
             <td class="mono">{{ r.run_id }}</td>
-            <td>{{ r.stage }}</td>
-            <td>{{ r.run_type }}</td>
-            <td><span class="pill status-{{ r.status }}"><span class="pill-dot"></span>{{ r.status }}</span></td>
+            <td>{{ r.stage|ui }}</td>
+            <td>{{ r.run_type|ui }}</td>
+            <td><span class="pill status-{{ r.status }}"><span class="pill-dot"></span>{{ r.status|ui }}</span></td>
             <td class="mono">{{ r.start_time.strftime('%Y-%m-%d %H:%M') if r.start_time else "—" }}</td>
             <td style="max-width:260px;white-space:normal;">{{ r.error_message or "—" }}</td>
           </tr>
@@ -73,7 +112,7 @@
       </table>
     </div>
   {% else %}
-    <div class="empty-state"><div class="empty-title">No runs logged yet</div></div>
+    <div class="empty-state"><div class="empty-title">{{ _("No runs logged yet") }}</div></div>
   {% endif %}
 </div>
 

@@ -7,7 +7,7 @@ not a separate branch of code.
   - Never attempted (last_fetched_date IS NULL)      -> full backfill fetch
   - pending/failed with retry_count < 3               -> retry (backfill or a
                                                          previously-failed maintenance fetch)
-  - complete but stale (last_fetched_date < today-1)  -> incremental maintenance fetch
+  - complete but missing the latest closed session  -> incremental maintenance fetch
 Newly added tickers (from universe sync) automatically re-enter backfill,
 since they get a fresh ingestion_state row with no last_fetched_date.
 """
@@ -15,9 +15,11 @@ since they get a fresh ingestion_state row with no last_fetched_date.
 import os
 import sys
 import time
+from math import isfinite
 from datetime import date, timedelta
 
 from . import budget
+from ..scoring.market import closed_session
 from ..providers.price_provider_base import AllProvidersUnavailableError, PriceProviderError
 from ..providers.provider_factory import fetch_with_fallback
 
@@ -73,24 +75,35 @@ def seed_new_tickers(conn):
 FAILED_RETRY_COOLDOWN_DAYS = int(os.environ.get("PRICE_FAILED_RETRY_COOLDOWN_DAYS", "14"))
 
 
-def get_candidates(conn, limit: int):
+def get_candidates(conn, limit: int, as_of=None):
+    as_of = as_of or closed_session()
     with conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT s.ticker, s.last_fetched_date, s.retry_count
+                SELECT s.ticker,
+                       CASE WHEN s.fetch_status = 'pending' AND s.retry_count = 0
+                            THEN NULL ELSE p.date END AS last_bar,
+                       s.retry_count
                 FROM ingestion_state s
                 JOIN universe u ON u.ticker = s.ticker AND u.is_active = TRUE
+                LEFT JOIN LATERAL (
+                    SELECT date FROM price_history
+                    WHERE ticker = s.ticker AND date <= %s
+                      AND close > 0 AND close < 'Infinity'::numeric
+                      AND (volume IS NULL OR volume > 0)
+                    ORDER BY date DESC LIMIT 1
+                ) p ON TRUE
                 WHERE s.data_type = 'price'
                   AND (
                         (s.fetch_status IN ('pending', 'failed') AND s.retry_count < %s)
-                     OR (s.fetch_status = 'complete' AND s.last_fetched_date < CURRENT_DATE - INTERVAL '1 day')
+                     OR (s.fetch_status = 'complete' AND p.date IS DISTINCT FROM %s)
                      OR (s.fetch_status = 'failed' AND s.last_attempt_at < NOW() - INTERVAL '%s days')
                   )
                 ORDER BY s.priority_rank ASC, s.last_attempt_at ASC NULLS FIRST
                 LIMIT %s
                 """,
-                (MAX_RETRY_COUNT, FAILED_RETRY_COOLDOWN_DAYS, limit),
+                (as_of, MAX_RETRY_COUNT, as_of, FAILED_RETRY_COOLDOWN_DAYS, limit),
             )
             return cur.fetchall()
 
@@ -159,8 +172,8 @@ def run(conn, job=None) -> dict:
             "stopped_early_reason": "",
         }
 
-    candidates = get_candidates(conn, tickers_remaining)
-    today = date.today()
+    as_of = closed_session()
+    candidates = get_candidates(conn, tickers_remaining, as_of)
     succeeded = 0
     failed = 0
     consecutive_failures = 0
@@ -170,18 +183,24 @@ def run(conn, job=None) -> dict:
         start_date = (
             last_fetched_date + timedelta(days=1)
             if last_fetched_date
-            else today - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
+            else as_of - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
         )
-        if start_date > today:
+        if start_date > as_of:
             # Already caught up (e.g. ran twice same day) — nothing to do, mark complete.
-            mark_success(conn, ticker, today, "n/a")
+            mark_success(conn, ticker, as_of, "n/a")
             consecutive_failures = 0
             continue
 
         try:
-            bars, provider_used = fetch_with_fallback(conn, ticker, start_date, today)
+            bars, provider_used = fetch_with_fallback(conn, ticker, start_date, as_of)
+            # Providers may return an unfinished session or a truncated range.
+            # Keep valid history and retry a missing last session on the next run.
+            bars = [b for b in bars if b.ticker == ticker and start_date <= b.date <= as_of]
             upsert_price_bars(conn, bars)
-            mark_success(conn, ticker, today, provider_used)
+            if not any(b.date == as_of and b.close is not None and isfinite(b.close)
+                       and b.close > 0 and (b.volume is None or b.volume > 0) for b in bars):
+                raise PriceProviderError(f"Missing closing quote for {as_of}")
+            mark_success(conn, ticker, as_of, provider_used)
             budget.record_usage(conn, "price", calls=1)
             succeeded += 1
             consecutive_failures = 0

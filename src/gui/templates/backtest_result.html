@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% from "_strategy.html" import description, timing with context %}
+{% block title %}{{ _("Backtest results") }} · {{ _("Quant Fund System") }}{% endblock %}
+{% block content %}
+{% set c = run.config_snapshot %}{% set m = run.summary %}
+<div class="page-header"><h1>{{ _("Backtest results") }}</h1><a class="btn" href="{{ url_for('gui.backtest',strategy=run.strategy_id) }}">← {{ _("Backtest") }}</a></div>
+<div class="research">
+<section class="section card">
+  <h2>{{ run.run_name }} · {{ run.start_date }} → {{ run.end_date }}</h2>
+  <div class="grid grid-4">
+    <div class="metric-card"><div class="label">{{ _("Total return") }}</div><div class="value {{ 'positive' if m.total_return >= 0 else 'negative' }}">{{ "%+.2f%%"|format(m.total_return) }}</div></div>
+    <div class="metric-card"><div class="label">{{ _("Max drawdown") }}</div><div class="value negative">{{ "%.2f%%"|format(m.drawdown) }}</div></div>
+    <div class="metric-card"><div class="label">{{ _("Win rate") }}</div><div class="value">{{ "%.2f%%"|format(m.win_rate) if m.win_rate is not none else "—" }}</div></div>
+    <div class="metric-card"><div class="label">{{ _("Ending equity") }}</div><div class="value">{{ "${:,.2f}".format(m.ending_nav) }}</div></div>
+  </div>
+  <p class="bt-note">{{ _("Sessions") }} {{ m.sessions }} · {{ _("Round trips") }} {{ m.trades }} · {{ _("Skipped") }} {{ m.skipped }} · {{ _("Fees and slippage") }} {{ "${:,.2f}".format(m.total_cost) }}</p>
+  {% if c.quality %}
+  <p id="execution-summary">{{ _("Fees") }} {{ "${:,.2f}".format(m.total_fees) }} · {{ _("Slippage cost") }} {{ "${:,.2f}".format(m.total_slippage) }} · {{ _("Reduced orders") }} {{ m.reduced_orders }}</p>
+  <p class="bt-note">{% if c.quality.before_first is defined %}{{ _("Before first quote (stock-days)") }} {{ c.quality.before_first }} · {{ _("Missing closes") }}{% else %}{{ _("Uncovered stock-days including pre-listing history") }}{% endif %} {{ c.quality.missing_closes }} · {{ _("Missing volume") }} {{ c.quality.missing_volume }} · {{ _("Ignored non-session bars") }} {{ c.quality.off_calendar }} · {{ _("Ignored filings with invalid dates") }} {{ c.quality.invalid_filings }}</p>
+  {% endif %}
+  <p id="rank-coverage">{{ _("Sessions with the requested rank on the previous trading day") }} · <strong>{{ days|selectattr('signal_ticker')|list|length }} / {{ m.sessions }}</strong></p>
+  {% if m.open_ticker %}
+  <p>{{ _("Open position") }} · {{ m.open_ticker }} × {{ m.open_shares }} · {{ "${:,.2f}".format(m.open_value) }}</p>
+  <p class="bt-note">{{ _("An unfinished position is valued at the final close and excluded from the win rate.") }}</p>
+  {% endif %}
+  <p>{{ c.name }} · {{ timing(c) }}</p>
+  <p class="strategy-description">{{ description(c) }}</p>
+  <figure class="bt-equity">
+    <figcaption>{{ _("Closing equity") }} · {{ "${:,.2f}".format(low) }} — {{ "${:,.2f}".format(high) }}</figcaption>
+    <svg viewBox="0 0 1000 160" preserveAspectRatio="none" role="img" aria-label="{{ _('Closing equity') }}">
+      <polyline points="{{ points }}" fill="none" stroke="currentColor" stroke-width="2" vector-effect="non-scaling-stroke"/>
+    </svg>
+    <div><span>{{ days[0].signal_date }}</span><span>{{ days[-1].sim_date }}</span></div>
+  </figure>
+  <details><summary>{{ _("Strategy and assumptions") }}</summary>
+    <p>{{ _("Rank") }} {{ c.pick_rank }} · {{ _("Allocation") }} {{ c.allocation_pct }}% · {{ _("Probability") }} ≥ {{ c.min_probability_pct }}% · {{ _("Trend filter") }} {{ ('yes' if c.trend_filter else 'no')|ui }}</p>
+    <p>{{ _("Initial capital (USD)") }} {{ "{:,.2f}".format(c.capital) }} · {% if c.quality %}{{ _("Buy fee (bps)") }} {{ c.fee_bps }} · {{ _("Sell fee (bps)") }} {{ c.sell_fee_bps }} · {{ _("Minimum fee per order (USD)") }} {{ c.minimum_fee }} · {{ _("Maximum entry size (% of previous volume)") }} {{ c.volume_pct }}{% else %}{{ _("Fee per side (bps)") }} {{ c.fee_bps }}{% endif %} · {{ _("Slippage per side (bps)") }} {{ c.slippage_bps }}</p>
+    <p>{{ _("Momentum and low volatility only") if c.price_only else _("All four factors") }} · {{ _("Monthly retraining uses up to 36 months with realized 21-session returns. At least 12 mature months are required. Earlier sessions stay in cash.") }}</p>
+    <p class="mono">{{ c.tickers|join(" · ") }}</p>
+  </details>
+  <p class="bt-note">{{ _("Using today’s stock list and sectors throughout history creates survivorship bias. Revised historical data can also affect results.") }}</p>
+</section>
+
+<section class="section card" id="trades">
+  <h2>{{ _("Position history") }}</h2>
+  {% if c.quality %}<p class="bt-note">{{ _("Requested shares are calculated before cash and volume limits. Slippage is already included in the fill prices.") }}</p>{% endif %}
+  <p class="bt-note">{{ _("Select a signal date to inspect the ranking behind that entry. Fill prices include slippage. Net P&L includes fees.") }}</p>
+  {% if orders %}
+  <div class="table-wrap bt-scroll">
+    <table>
+      <thead><tr><th>{{ _("Last realized training outcome") }}</th><th>{{ _("Signal date") }}</th><th>{{ _("Ticker") }}</th><th>{{ _("Entry") }}</th><th>{{ _("Buy price") }}</th><th>{{ _("Exit") }}</th><th>{{ _("Sell price") }}</th>{% if c.quality %}<th>{{ _("Requested shares") }}</th>{% endif %}<th>{{ _("Shares") }}</th><th>{{ _("Fees") }}</th>{% if c.quality %}<th>{{ _("Slippage cost") }}</th>{% endif %}<th>{{ _("Net P&L") }}</th></tr></thead>
+      <tbody>{% for o in orders %}
+      <tr {% if o.signal_date == signal_day %}class="bt-selected"{% endif %}>
+        <td>{{ o.label_end or "—" }}</td>
+        <td><a class="bt-link" href="{{ url_for('gui.backtest_result',run_id=run.backtest_id,signal=o.signal_date,_anchor='signals') }}">{{ o.signal_date }}</a></td>
+        <td>{{ o.ticker }}</td><td>{{ o.entry_date }} · {{ o.entry_time|ui }}</td><td>{{ "%.4f"|format(o.buy) }}</td>
+        {% if o.exit_date %}<td>{{ o.exit_date }} · {{ o.exit_time|ui }}</td><td>{{ "%.4f"|format(o.sell) }}</td>
+        {% else %}<td>{{ _("Open position") }}</td><td>—</td>{% endif %}
+        {% if c.quality %}<td>{{ o.requested_qty }}</td>{% endif %}<td>{{ o.quantity }}</td><td>{{ "%.2f"|format(o.costs) }}</td>{% if c.quality %}<td>{{ "%.2f"|format(o.slippage) }}</td>{% endif %}<td>{{ "%+.2f"|format(o.pnl) if o.pnl is not none else "—" }}</td>
+      </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+  {% else %}<p>{{ _("No trades logged yet") }}</p>{% endif %}
+</section>
+<section class="section card" id="daily-nav">
+  <h2>{{ _("Daily equity and positions") }}</h2>
+  <div class="table-wrap bt-scroll">
+    <table>
+      <thead><tr><th>{{ _("Trade date") }}</th><th>{{ _("Signal date") }}</th><th>{{ _("Buy") }}</th><th>{{ _("Sell") }}</th><th>{{ _("Closing position") }}</th><th>{{ _("Market value") }}</th><th>{{ _("Daily return") }}</th><th>{{ _("Closing equity") }}</th></tr></thead>
+      <tbody>{% for d in days|reverse %}
+      <tr {% if d.signal_date == signal_day %}class="bt-selected"{% endif %}>
+        <td>{{ d.sim_date }}</td>
+        <td><a class="bt-link" href="{{ url_for('gui.backtest_result',run_id=run.backtest_id,signal=d.signal_date,_anchor='signals') }}">{{ d.signal_date }}</a></td>
+        <td>{{ d.buy_ticker or (d.skip_reason|ui if d.skip_reason else "—") }}</td>
+        <td>{{ d.sell_ticker or "—" }}</td>
+        <td>{% if d.held_ticker %}{{ d.held_ticker }} × {{ d.held_qty }}{% else %}—{% endif %}</td>
+        <td>{{ "{:,.2f}".format(d.long_sleeve_value) }}</td>
+        <td>{{ "%+.2f%%"|format(d.daily_return_pct) }}</td><td>{{ "{:,.2f}".format(d.total_nav) }}</td>
+      </tr>
+      {% endfor %}</tbody>
+    </table>
+  </div>
+</section>
+<section class="section card" id="signals">
+  <h2>{{ _("Daily rankings") }} · {{ signal_day }}</h2>
+  <form method="get" action="#signals" class="bt-line">
+    <label for="signal">{{ _("Signal date") }}</label>
+    <select name="signal" id="signal">
+      {% for day in signal_dates %}<option value="{{ day }}" {% if day == signal_day %}selected{% endif %}>{{ day }}</option>{% endfor %}
+    </select>
+    <button class="btn btn-sm">{{ _("View rankings") }}</button>
+  </form>
+  <p id="ranked-stocks">{{ _("Stocks ranked in this run’s universe") }} · <strong>{{ signals|selectattr('pick_rank')|list|length }} / {{ c.tickers|length }}</strong></p>
+  <p class="bt-note">{{ _("Daily factor scores are shown below. The model uses their month-to-date means. Stocks without usable factors are excluded.") }}</p>
+  {% if signal_day == days[-1].sim_date %}
+  <p class="bt-note">{{ _("The last session’s ranking is for inspection only. It cannot trigger a trade in this run.") }}</p>
+  {% endif %}
+  {% if signals %}
+  {% if signals[0].label_end %}<p>{{ _("Last realized training outcome") }} · {{ signals[0].label_end }} · {{ signals[0].model_ref }}</p>{% endif %}
+  <div class="table-wrap">
+    <table>
+      <tr><th>{{ _("Rank") }}</th><th>{{ _("Ticker") }}</th><th>{{ _("Top 10% probability") }}</th><th>{{ _("Momentum z") }}</th><th>{{ _("Low-vol z") }}</th><th>{{ _("Quality z") }}</th><th>{{ _("Value z") }}</th><th>{{ _("Above MA20") }}</th></tr>
+      {% for r in signals %}
+      <tr {% if r.pick_rank == c.pick_rank %}class="bt-selected"{% endif %}>
+        <td>{{ r.pick_rank or "—" }}</td><td>{{ r.ticker }}</td>
+        <td>{{ "%.2f%%"|format(r.probability*100) if r.probability is not none else "—" }}</td>
+        {% for val in [r.momentum_z,r.lowvol_z,r.quality_z,r.value_z] %}<td>{{ "%.3f"|format(val) if val is not none else "—" }}</td>{% endfor %}
+        <td>{{ ('yes' if r.above_ma20 else 'no')|ui }}</td>
+      </tr>
+      {% endfor %}
+    </table>
+  </div>
+  {% else %}<p>{{ _("No signal data for this session.") }}</p>{% endif %}
+</section>
+</div>
+{% endblock %}

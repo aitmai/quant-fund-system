@@ -1,5 +1,4 @@
 import unittest
-from datetime import date
 from unittest.mock import MagicMock, patch
 
 from src.ingestion import price_ingestion
@@ -24,7 +23,9 @@ class TestPriceIngestionPacing(unittest.TestCase):
             ("MSFT", None, 0),
             ("TSCO", None, 0),
         ]
-        mock_fetch.return_value = ([PriceBar("X", date(2026, 1, 2), 1, 1, 1, 1, 1, 100)], "yfinance")
+        mock_fetch.side_effect = lambda conn, ticker, start, end: (
+            [PriceBar(ticker, end, 1, 1, 1, 1, 1, 100)], "yfinance"
+        )
 
         price_ingestion.run(MagicMock())
 
@@ -118,7 +119,7 @@ class TestPriceIngestionPacing(unittest.TestCase):
 
         def fetch_side_effect(conn, ticker, start_date, end_date):
             if ticker == "GOOD":
-                return [PriceBar(ticker, date(2026, 1, 2), 1, 1, 1, 1, 1, 100)], "yfinance"
+                return [PriceBar(ticker, end_date, 1, 1, 1, 1, 1, 100)], "yfinance"
             raise PriceProviderError("rate limit", retryable=True)
 
         mock_fetch.side_effect = fetch_side_effect
@@ -187,7 +188,6 @@ class TestGetCandidatesQuery(unittest.TestCase):
 
         self.assertIn("fetch_status = 'failed'", executed_sql)
         self.assertIn("last_attempt_at < NOW() - INTERVAL", executed_sql)
-        # MAX_RETRY_COUNT, FAILED_RETRY_COOLDOWN_DAYS, limit — in that order.
         self.assertIn(price_ingestion.FAILED_RETRY_COOLDOWN_DAYS, executed_params)
 
     def test_cooldown_days_configurable_via_env(self):

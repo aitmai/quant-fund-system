@@ -24,14 +24,7 @@ this codebase, not two subtly different ones.
 
 KNOWN v1 LIMITATIONS (explicit open items, same pattern as this repo's
 other phase addenda):
-  - `next_trading_day()` only skips weekends, not market holidays —
-    DESIGN.md doesn't specify a holiday calendar and this repo has no
-    trading-calendar dependency yet (e.g. pandas_market_calendars). A
-    pick generated the evening before a market holiday would get a
-    trade_date that's actually closed. Low-frequency edge case (a
-    handful of days/year), worth fixing once a holiday calendar is
-    actually wired in somewhere in this codebase rather than adding a
-    hardcoded holiday list here.
+  - The exchange calendar determines the next trading session.
   - `position_size` and `dollar_allocated` are set to the SAME computed
     value. DESIGN.md's schema has both columns but only specifies one
     formula ("Position_size = ..."), with no stated distinction or
@@ -61,6 +54,8 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from src.db import get_connection
+from src.scoring.market import closed_session
+from src.scoring.point_in_time import sessions
 from src.hedge.volatility import daily_returns_pct, realized_volatility_annualized
 from src.job_run import JobRun
 
@@ -72,12 +67,8 @@ PRICE_HISTORY_LOOKBACK_DAYS = 60  # calendar-day buffer so 21 TRADING days of hi
 
 
 def _next_trading_day(as_of: date) -> date:
-    """Next weekday after as_of. Does NOT account for market holidays —
-    see module docstring's known limitations."""
-    next_day = as_of + timedelta(days=1)
-    while next_day.weekday() >= 5:  # 5=Saturday, 6=Sunday
-        next_day += timedelta(days=1)
-    return next_day
+    """First actual XNYS session after the signal, including holiday closures."""
+    return sessions(as_of + timedelta(days=1), as_of + timedelta(days=14))[0].date()
 
 
 def _fetch_stage4_accepted(cur, score_date):
@@ -132,10 +123,10 @@ def _fetch_realized_vol(cur, ticker, as_of_date):
 
 def main():
     parser = argparse.ArgumentParser(description="Stage 5 risk-parity sizing (Phase 5).")
-    parser.add_argument("--score-date", help="Size candidates filtered as of this date, YYYY-MM-DD. Defaults to today.")
+    parser.add_argument("--score-date", help="Size candidates filtered as of this date, YYYY-MM-DD. Defaults to the last closed session.")
     parser.add_argument("--triggered-by", default=None)
     args = parser.parse_args()
-    score_date = date.fromisoformat(args.score_date) if args.score_date else date.today()
+    score_date = closed_session(date.fromisoformat(args.score_date) if args.score_date else None)
     trade_date = _next_trading_day(score_date)
 
     conn = get_connection()

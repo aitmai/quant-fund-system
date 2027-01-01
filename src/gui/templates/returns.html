@@ -1,29 +1,29 @@
 {% extends "base.html" %}
-{% block title %}Returns · Quant Fund System{% endblock %}
+{% block title %}{{ _("Returns") }} · {{ _("Quant Fund System") }}{% endblock %}
 {% block content %}
 
-<div class="page-header"><h1>Returns</h1></div>
+<div class="page-header"><h1>{{ _("Returns") }}</h1></div>
 
 <div class="card">
   <div class="table-wrap">
     <table>
-      <tr><th>Horizon</th><th>Portfolio return</th><th>S&amp;P 500 return</th></tr>
+      <tr><th>{{ _("Horizon") }}</th><th>{{ _("Portfolio return") }}</th><th>{{ _("S&P 500 return") }}</th></tr>
       {% for r in rows %}
         <tr>
-          <td>{{ r.label }}</td>
+          <td>{{ r.label|ui }}</td>
           {% if r.has_history %}
             <td class="mono {{ 'positive' if r.portfolio_return_pct and r.portfolio_return_pct >= 0 else 'negative' if r.portfolio_return_pct else '' }}">
               {{ "%.2f%%"|format(r.portfolio_return_pct) if r.portfolio_return_pct is not none else "—" }}
             </td>
-            <td class="mono">{{ "%.2f%%"|format(r.benchmark_return_pct) if r.benchmark_return_pct is not none else "Not yet ingested" }}</td>
+            <td class="mono">{{ "%.2f%%"|format(r.benchmark_return_pct) if r.benchmark_return_pct is not none else _("Not yet ingested") }}</td>
           {% else %}
-            <td colspan="2" class="hint">Insufficient history</td>
+            <td colspan="2" class="hint">{{ _("Insufficient history") }}</td>
           {% endif %}
         </tr>
       {% endfor %}
     </table>
   </div>
-  <div class="hint" style="margin-top:12px;">Populates automatically as portfolio_snapshots accumulates real history past each horizon. Benchmark comparison needs an S&amp;P 500 return series, not yet ingested anywhere in this schema.</div>
+  <div class="hint" style="margin-top:12px;">{{ _("Populates automatically as portfolio_snapshots accumulates real history past each horizon. Benchmark comparison needs an S&P 500 return series, not yet ingested anywhere in this schema.") }}</div>
 </div>
 
 {% endblock %}

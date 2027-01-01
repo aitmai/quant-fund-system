@@ -1,20 +1,8 @@
-"""
-Shared monthly feature aggregation for Stage 3 (ML Ranking) — DESIGN.md
-§3 Stage 3, §13 Phase 3.
+"""Shared factor order and target threshold, plus legacy snapshot queries.
 
-Both the training script and the daily inference cron need to turn raw
-weekly factor_scores rows into the SAME monthly-averaged feature
-representation the model was actually fit on — this module is the one
-place that logic lives, so training and serving can never quietly drift
-apart (a classic source of silent model degradation: if inference fed
-raw weekly z-scores while the model was trained on monthly averages,
-predictions would be systematically wrong without any error being
-raised anywhere).
-
-FEATURE_COLUMNS defines both the feature set AND their order — the
-trained model's coefficients are positional, so this list's order must
-stay stable across training and inference. Change it only by retraining
-immediately after.
+Live scoring, model archiving and backtests use point_in_time.rank_history
+for both feature aggregation and label construction. Historical reporting
+can still read the stored factor snapshots using the helpers below.
 """
 
 from datetime import date

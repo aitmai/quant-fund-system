@@ -1,16 +1,21 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="{{ locale }}">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{% block title %}Quant Fund System{% endblock %}</title>
+  <title>{% block title %}{{ _('Quant Fund System') }}{% endblock %}</title>
   <link rel="stylesheet" href="{{ url_for('gui.static', filename='css/style.css') }}">
 </head>
 <body>
   <nav class="nav-bar">
     <span class="nav-brand">AIDITORIAL / QUANT-FUND</span>
+    <form class="language-switch" method="post" action="{{ url_for('gui.set_language') }}" aria-label="{{ _('Language') }}">
+      <input type="hidden" name="next" value="{{ request.full_path if request.query_string else request.path }}">
+      <button type="submit" name="locale" value="zh-CN" lang="zh-CN" aria-pressed="{{ 'true' if locale == 'zh-CN' else 'false' }}">中文</button>
+      <button type="submit" name="locale" value="en" lang="en" aria-pressed="{{ 'true' if locale == 'en' else 'false' }}">English</button>
+    </form>
     {% for endpoint, label in nav_items %}
-      <a class="nav-tab {% if request.endpoint == endpoint %}active{% endif %}" href="{{ url_for(endpoint) }}">{{ label }}</a>
+      <a class="nav-tab {% if request.endpoint == endpoint or (endpoint == 'gui.strategies' and request.endpoint == 'gui.strategy_form') or (endpoint == 'gui.backtest' and request.endpoint in ['gui.backtest_run','gui.backtest_result']) %}active{% endif %}" href="{{ url_for(endpoint) }}">{{ _(label) }}</a>
     {% endfor %}
   </nav>
 

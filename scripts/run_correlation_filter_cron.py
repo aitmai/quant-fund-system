@@ -63,6 +63,7 @@ import numpy as np
 import pandas as pd
 
 from src.db import get_connection
+from src.scoring.market import closed_session
 from src.job_run import JobRun
 
 STAGE3_SHORTLIST_SIZE = int(os.environ.get("STAGE3_SHORTLIST_SIZE", "50"))
@@ -96,14 +97,14 @@ def _fetch_stage3_shortlist(cur, score_date, limit):
             SELECT r.run_id
             FROM ml_rankings r
             JOIN job_runs j ON j.run_id = r.run_id
-            WHERE r.score_date = %s
-            ORDER BY j.start_time DESC
+            WHERE r.score_date = %s AND j.status = 'complete' AND r.label_end IS NOT NULL
+            ORDER BY j.start_time DESC, r.run_id DESC
             LIMIT 1
         )
         SELECT ticker, p_outperform
         FROM ml_rankings
         WHERE score_date = %s AND run_id = (SELECT run_id FROM latest_run)
-        ORDER BY p_outperform DESC
+        ORDER BY p_outperform DESC, ticker
         """,
         (score_date, score_date),
     )
@@ -151,10 +152,10 @@ def _fetch_returns_matrix(cur, tickers, as_of_date, window_days):
 
 def main():
     parser = argparse.ArgumentParser(description="Stage 4 correlation + sector-cap filter (Phase 4).")
-    parser.add_argument("--score-date", help="Filter as of this date, YYYY-MM-DD. Defaults to today.")
+    parser.add_argument("--score-date", help="Filter as of this date, YYYY-MM-DD. Defaults to the last closed session.")
     parser.add_argument("--triggered-by", default=None)
     args = parser.parse_args()
-    score_date = date.fromisoformat(args.score_date) if args.score_date else date.today()
+    score_date = closed_session(date.fromisoformat(args.score_date) if args.score_date else None)
 
     conn = get_connection()
     try:
