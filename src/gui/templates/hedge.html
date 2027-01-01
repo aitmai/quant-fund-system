@@ -26,7 +26,7 @@
     <h2>Vol signal history</h2>
     <div class="table-wrap">
       <table>
-        <tr><th>Date</th><th>Implied vol</th><th>Realized vol</th><th>GARCH forecast</th><th>Term structure</th></tr>
+        <tr><th>Date</th><th>Implied vol</th><th>Realized vol</th><th title="GARCH(1,1) forecast of average volatility over the selected put's remaining life. Rows from before the horizon change hold a one-day forecast.">GARCH forecast (put horizon)</th><th>Term structure</th></tr>
         {% for h in history %}
           <tr>
             <td class="mono">{{ h.date }}</td>

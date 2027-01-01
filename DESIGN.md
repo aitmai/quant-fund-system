@@ -102,7 +102,7 @@ New stage, runs daily after Stage 5, across **all held positions** (not just the
 Replaces fixed VIX-level thresholds (15/20/25) with a continuous signal combining:
   - Implied vs. realized volatility spread
   - VIX term structure (contango/backwardation)
-  - GARCH(1,1) forward volatility forecast
+  - GARCH(1,1) forward volatility forecast — forecast as the **average volatility over the selected put's remaining life** (its DTE in trading days), not the one-day-ahead figure. Implied vol prices the whole period to expiration, so a one-day forecast is not comparable with it: GARCH forecasts mean-revert, so the one-day number overstates the gap in both calm and stressed markets. Known remaining bias: the implied vol logged is the ~30-delta put's own, which carries a skew premium over at-the-money.
 
 **Concrete tradable instruments (previously left abstract — now pinned down):**
 - **Volatility leg:** VIX **futures** (front-month), not spot VIX (which isn't directly tradable). Roll rule: roll to the next month's contract 5 trading days before front-month expiry. Contango/backwardation drag from the roll is explicitly modeled — logged in `vol_hedge_state` as a running cost, not ignored.
