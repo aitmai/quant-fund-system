@@ -29,4 +29,4 @@ def get_db_connection():
     try:
         return psycopg2.connect(database_url, cursor_factory=psycopg2.extras.RealDictCursor)
     except Exception as exc:
-        raise DatabaseUnavailable(f"Could not connect to Supabase: {exc}") from exc
+        raise DatabaseUnavailable(f"Could not connect to PostgreSQL: {exc}") from exc

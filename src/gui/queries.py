@@ -16,12 +16,11 @@ honest state of the system today, not a placeholder.
 
 from datetime import date, timedelta
 
+from src.scoring.market import closed_session
+
 # Pipeline stages, in Stage order, mapped to the exact job_runs.stage
 # value each cron script writes (confirmed against scripts/run_*.py —
-# see JobRun(conn, stage="...") calls). Stages with no script yet
-# (ml_ranking onward) use the key their eventual Phase 3-6 script is
-# expected to use; they'll show as 'idle' until that phase is built,
-# which is the honest current state, not a placeholder guess.
+# see JobRun(conn, stage="...") calls). Stages without a run show as idle.
 PIPELINE_STAGES = [
     ("universe_sync", "Stage 1 · Universe Sync"),
     ("ingestion_price", "Stage 1 · Price Ingestion"),
@@ -172,13 +171,19 @@ def get_ingestion_progress(conn):
         cur.execute(
             """
             SELECT ic.data_type, ic.daily_budget,
-                   COUNT(*) FILTER (WHERE ist.fetch_status = 'complete') AS complete_count,
-                   COUNT(*) AS total_count
+                   COUNT(u.ticker) FILTER (WHERE ist.fetch_status = 'complete' AND
+                       (ic.data_type <> 'price' OR EXISTS (
+                           SELECT 1 FROM price_history p WHERE p.ticker = u.ticker AND p.date = %s
+                             AND p.close > 0 AND p.close < 'Infinity'::numeric
+                             AND (p.volume IS NULL OR p.volume > 0)
+                       ))) AS complete_count,
+                   COUNT(u.ticker) AS total_count
             FROM ingestion_config ic
-            LEFT JOIN ingestion_state ist ON ist.data_type = ic.data_type
+            LEFT JOIN universe u ON u.is_active
+            LEFT JOIN ingestion_state ist ON ist.data_type = ic.data_type AND ist.ticker = u.ticker
             GROUP BY ic.data_type, ic.daily_budget
             ORDER BY ic.data_type
-            """
+            """, (closed_session(),)
         )
         rows = cur.fetchall()
 
@@ -230,11 +235,11 @@ def add_manual_ticker(conn, ticker, company_name, sector):
             INSERT INTO universe (ticker, company_name, sector, source, is_active)
             VALUES (%s, %s, %s, 'manual', TRUE)
             ON CONFLICT (ticker) DO UPDATE SET
-                company_name = EXCLUDED.company_name,
-                sector = EXCLUDED.sector,
+                company_name = COALESCE(EXCLUDED.company_name, universe.company_name),
+                sector = COALESCE(EXCLUDED.sector, universe.sector),
                 is_active = TRUE
             """,
-            (ticker, company_name or None, sector or None),
+            (ticker, (company_name or "").strip() or None, (sector or "").strip() or None),
         )
         cur.execute(
             """
@@ -246,38 +251,26 @@ def add_manual_ticker(conn, ticker, company_name, sector):
     conn.commit()
 
 
+def _queue_ingestion(conn, ticker, data_type, *, refresh):
+    """A new symbol may have no ingestion_state until its first scheduled job."""
+    with conn, conn.cursor() as cur:
+        cur.execute("""
+            INSERT INTO ingestion_state (ticker, data_type, priority_rank)
+            SELECT u.ticker, ic.data_type, 0 FROM universe u CROSS JOIN ingestion_config ic
+            WHERE u.is_active AND u.ticker = %s AND ic.data_type = %s
+            ON CONFLICT (ticker, data_type) DO UPDATE SET
+                priority_rank = 0,
+                fetch_status = CASE WHEN %s THEN 'pending' ELSE ingestion_state.fetch_status END,
+                retry_count = CASE WHEN %s THEN 0 ELSE ingestion_state.retry_count END
+        """, (ticker.strip().upper(), data_type, refresh, refresh))
+
+
 def prioritize_ticker(conn, ticker, data_type):
-    """Bumps a ticker to the front of the next ingestion cron run. This is
-    a cheap, instant metadata write only — it does NOT trigger a fetch
-    itself. The actual fetch still happens on the next scheduled cron run,
-    same as every other ticker; this just changes its place in line."""
-    ticker = ticker.strip().upper()
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE ingestion_state SET priority_rank = 0
-            WHERE ticker = %s AND data_type = %s
-            """,
-            (ticker, data_type),
-        )
-    conn.commit()
+    _queue_ingestion(conn, ticker, data_type, refresh=False)
 
 
 def force_refresh_ticker(conn, ticker, data_type):
-    """Resets a ticker back to 'pending' so the next cron run re-fetches
-    it, same mechanism used to reset stale post-bugfix data during Phase 1
-    (see conversation history: the ingestion_state.fetch_status reset used
-    to force re-fetching fundamentals after the exact-date-match fix)."""
-    ticker = ticker.strip().upper()
-    with conn.cursor() as cur:
-        cur.execute(
-            """
-            UPDATE ingestion_state SET fetch_status = 'pending', retry_count = 0, priority_rank = 0
-            WHERE ticker = %s AND data_type = %s
-            """,
-            (ticker, data_type),
-        )
-    conn.commit()
+    _queue_ingestion(conn, ticker, data_type, refresh=True)
 
 
 # ---------------------------------------------------------------- 11.4 Pipeline Runner
@@ -298,39 +291,40 @@ def get_pipeline_runs(conn, stage=None, run_type=None, limit=50):
         return cur.fetchall()
 
 
-def get_latest_factor_scores(conn, limit=25):
-    # CONFIRMED (2026-07-14): factor_scores' PRIMARY KEY is (ticker,
-    # score_date, run_id) — INTENTIONALLY keeps every run as its own row
-    # for audit history, not overwritten. But run_id is a random UUID
-    # (job_run.py: f"{stage}-{uuid4().hex[:10]}"), NOT chronologically
-    # sortable — so a plain `WHERE score_date = MAX(score_date)` returns
-    # EVERY run from today mixed together, with no way to tell which row
-    # per ticker is actually the latest. On a day with several manual
-    # re-runs (common while iterating), this silently mixes stale and
-    # fresh values for the same ticker with no indication anything is
-    # wrong. Fixed by joining to job_runs (which DOES have start_time)
-    # and keeping only the most-recent run per ticker via ROW_NUMBER().
+def get_latest_ml_rankings(conn):
+    """Prefer audited runs over pre-migration scores, including old holiday rows."""
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            WITH ranked AS (
-                SELECT fs.ticker, fs.score_date, fs.momentum_z, fs.quality_z,
-                       fs.value_z, fs.lowvol_z, fs.decile_rank,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY fs.ticker ORDER BY jr.start_time DESC
-                       ) AS rn
-                FROM factor_scores fs
-                JOIN job_runs jr ON jr.run_id = fs.run_id
-                WHERE fs.score_date = (SELECT MAX(score_date) FROM factor_scores)
+        cur.execute("""
+            WITH latest AS (
+                SELECT r.run_id, r.score_date, j.scoring_info
+                FROM ml_rankings r JOIN job_runs j USING (run_id)
+                WHERE j.status = 'complete'
+                ORDER BY (r.label_end IS NOT NULL) DESC, r.score_date DESC, j.start_time DESC, r.run_id DESC
+                LIMIT 1
+            )
+            SELECT COALESCE(r.pick_rank, ROW_NUMBER() OVER (ORDER BY r.p_outperform DESC, r.ticker)) AS rank,
+                   r.ticker, r.score_date, r.model_version, r.p_outperform, r.available,
+                   r.label_end, l.scoring_info
+            FROM ml_rankings r JOIN latest l USING (run_id, score_date)
+            ORDER BY rank, r.ticker
+        """)
+        return cur.fetchall()
+
+
+def get_latest_factor_scores(conn, limit=25):
+    """Never combine symbols from different runs or show a failed publication."""
+    with conn.cursor() as cur:
+        cur.execute("""
+            WITH latest AS (
+                SELECT fs.run_id, fs.score_date
+                FROM factor_scores fs JOIN job_runs j USING (run_id)
+                WHERE j.status = 'complete'
+                ORDER BY fs.score_date DESC, j.start_time DESC, fs.run_id DESC LIMIT 1
             )
             SELECT ticker, score_date, momentum_z, quality_z, value_z, lowvol_z, decile_rank
-            FROM ranked
-            WHERE rn = 1
-            ORDER BY momentum_z DESC NULLS LAST
-            LIMIT %s
-            """,
-            (limit,),
-        )
+            FROM factor_scores JOIN latest USING (run_id, score_date)
+            ORDER BY momentum_z DESC NULLS LAST, ticker LIMIT %s
+        """, (limit,))
         return cur.fetchall()
 
 
@@ -501,38 +495,81 @@ def get_backtest_experiment_log(conn, limit=25):
         return cur.fetchall()
 
 
-def queue_backtest_run(conn, run_name, start_date, end_date, config_snapshot, is_holdout_run=False):
-    """Writes queued backtest_runs + backtest_segments rows (one per
-    calendar year in range), per DESIGN.md §11.9. Deliberately does NOT
-    execute anything — Phase 10's actual backtest engine (year-segmented
-    GitHub Actions runs) doesn't exist yet, so this queues real rows an
-    eventual worker can pick up, rather than faking execution."""
-    import uuid
-
-    backtest_id = f"bt-{uuid.uuid4().hex[:12]}"
+def get_strategies(conn):
     with conn.cursor() as cur:
-        cur.execute(
-            """
-            INSERT INTO backtest_runs (backtest_id, run_name, start_date, end_date,
-                                        config_snapshot, is_holdout_run, status, progress_pct)
-            VALUES (%s, %s, %s, %s, %s, %s, 'queued', 0)
-            """,
-            (backtest_id, run_name, start_date, end_date, config_snapshot, is_holdout_run),
-        )
-        year = start_date.year
-        idx = 0
-        while year <= end_date.year:
-            seg_start = date(year, 1, 1) if year > start_date.year else start_date
-            seg_end = date(year, 12, 31) if year < end_date.year else end_date
-            cur.execute(
-                """
-                INSERT INTO backtest_segments (segment_id, backtest_id, segment_index,
-                                                segment_start_date, segment_end_date, status)
-                VALUES (%s, %s, %s, %s, %s, 'queued')
-                """,
-                (f"{backtest_id}-seg{idx}", backtest_id, idx, seg_start, seg_end),
-            )
-            year += 1
-            idx += 1
-    conn.commit()
-    return backtest_id
+        cur.execute("""
+            SELECT s.*, latest.backtest_id AS latest_run
+            FROM backtest_strategies s
+            LEFT JOIN (
+                SELECT DISTINCT ON (strategy_id) strategy_id, backtest_id
+                FROM backtest_runs WHERE summary IS NOT NULL AND status='complete'
+                ORDER BY strategy_id, completed_at DESC, backtest_id DESC
+            ) latest ON latest.strategy_id=s.id
+            ORDER BY s.created_at DESC, s.id
+        """)
+        return cur.fetchall()
+
+
+def get_strategy(conn, strategy_id):
+    with conn.cursor() as cur:
+        cur.execute("SELECT * FROM backtest_strategies WHERE id=%s", (strategy_id,))
+        return cur.fetchone()
+
+
+def get_history_range(conn):
+    with conn.cursor() as cur:
+        cur.execute("""SELECT MIN(date) AS first, MAX(date) AS last, COUNT(DISTINCT p.ticker) AS tickers
+                       FROM price_history p JOIN universe u USING (ticker) WHERE u.is_active""")
+        return cur.fetchone()
+
+
+def get_backtest_result(conn, run_id, signal_day=None):
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT * FROM backtest_runs WHERE backtest_id=%s AND summary IS NOT NULL
+        """, (run_id,))
+        run = cur.fetchone()
+        if not run:
+            return None
+        cur.execute("""
+            SELECT p.*, b.ticker AS buy_ticker, s.ticker AS sell_ticker
+            FROM backtest_portfolio_snapshots p
+            LEFT JOIN backtest_trades b ON b.backtest_id=p.backtest_id AND b.sim_date=p.sim_date AND b.side='buy'
+            LEFT JOIN backtest_trades s ON s.backtest_id=p.backtest_id AND s.sim_date=p.sim_date AND s.side='sell'
+            WHERE p.backtest_id=%s ORDER BY p.sim_date
+        """, (run_id,))
+        days = cur.fetchall()
+        cur.execute("""
+            SELECT b.ticker, b.quantity, b.requested_qty, b.price AS buy, s.price AS sell, sig.label_end,
+                   b.reference_price AS buy_reference, s.reference_price AS sell_reference,
+                   b.slippage_cost + COALESCE(s.slippage_cost,0) AS slippage,
+                   b.sim_date AS entry_date, s.sim_date AS exit_date,
+                   COALESCE(b.signal_date,p.signal_date) AS signal_date,
+                   COALESCE(b.execution_time,'open') AS entry_time,
+                   COALESCE(s.execution_time,'close') AS exit_time,
+                   b.transaction_cost + COALESCE(s.transaction_cost,0) AS costs,
+                   s.dollar_amount - s.transaction_cost - b.dollar_amount - b.transaction_cost AS pnl
+            FROM backtest_trades b
+            JOIN backtest_portfolio_snapshots p ON p.backtest_id=b.backtest_id AND p.sim_date=b.sim_date
+            LEFT JOIN backtest_daily_signals sig ON sig.backtest_id=b.backtest_id
+                 AND sig.session_date=COALESCE(b.signal_date,p.signal_date) AND sig.ticker=b.ticker
+            LEFT JOIN backtest_trades s ON s.backtest_id=b.backtest_id AND s.side='sell'
+                 AND COALESCE(s.entry_date,s.sim_date)=b.sim_date
+            WHERE b.backtest_id=%s AND b.side='buy'
+            ORDER BY b.sim_date DESC
+        """, (run_id,))
+        orders = cur.fetchall()
+        signal_day = signal_day or days[-1]["signal_date"]
+        cur.execute("""
+            SELECT * FROM backtest_daily_signals WHERE backtest_id=%s AND session_date=%s
+            ORDER BY pick_rank NULLS LAST, ticker
+        """, (run_id, signal_day))
+        signals = cur.fetchall()
+        # A two-session confirmation also has one signal before the first decision pair.
+        cur.execute("SELECT min(session_date) AS first FROM backtest_daily_signals WHERE backtest_id=%s",
+                    (run_id,))
+        first = cur.fetchone()["first"]
+        signal_dates = [days[-1]["sim_date"], *(d["signal_date"] for d in reversed(days))]
+        if first and first < signal_dates[-1]:
+            signal_dates.append(first)
+        return run, days, orders, signal_day, signals, signal_dates

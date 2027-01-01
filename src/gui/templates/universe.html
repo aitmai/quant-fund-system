@@ -1,65 +1,63 @@
 {% extends "base.html" %}
-{% block title %}Universe & Ingestion · Quant Fund System{% endblock %}
+{% block title %}{{ _("Universe & Ingestion") }} · {{ _("Quant Fund System") }}{% endblock %}
 {% block content %}
 
-<div class="page-header"><h1>Universe &amp; Ingestion</h1></div>
+<div class="page-header"><h1>{{ _("Universe & Ingestion") }}</h1></div>
 
 <div class="section grid grid-2">
   {% for p in progress %}
     <div class="card">
-      <div class="label" style="font-size:11px;text-transform:uppercase;color:var(--text-dim);letter-spacing:0.06em;">{{ p.data_type }}</div>
+      <div class="label" style="font-size:11px;text-transform:uppercase;color:var(--text-dim);letter-spacing:0.06em;">{{ p.data_type|ui }}</div>
       <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:6px;">
         <span class="mono" style="font-size:18px;">{{ p.complete_count }} / {{ p.total_count }}</span>
-        <span class="hint">{{ p.days_remaining ~ " day(s) left at current budget" if p.days_remaining is not none else "no daily budget configured" }}</span>
+        <span class="hint">{% if p.days_remaining is none %}{{ _("no daily budget configured") }}{% elif p.days_remaining == 1 %}{{ _("1 day left at current budget") }}{% else %}{{ _("{days} days left at current budget", days=p.days_remaining) }}{% endif %}</span>
       </div>
       <div class="progress-track">
         <div class="progress-fill" style="width: {{ (p.complete_count / p.total_count * 100) if p.total_count else 0 }}%;"></div>
       </div>
-      <div class="hint">daily_budget: {{ p.daily_budget }}/day</div>
+      <div class="hint">{{ _("Daily budget: {budget} per day", budget=p.daily_budget) }}</div>
     </div>
   {% endfor %}
 </div>
 
 <div class="section card">
-  <h2>Add ticker manually</h2>
+  <h2>{{ _("Add ticker manually") }}</h2>
   <form method="post" action="{{ url_for('gui.universe_add') }}" style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
     <div class="field" style="margin-bottom:0;">
-      <label>Ticker</label>
+      <label>{{ _("Ticker") }}</label>
       <input type="text" name="ticker" placeholder="AAPL" required>
     </div>
     <div class="field" style="margin-bottom:0;">
-      <label>Company name</label>
+      <label>{{ _("Company name") }}</label>
       <input type="text" name="company_name" placeholder="Apple Inc.">
     </div>
     <div class="field" style="margin-bottom:0;">
-      <label>Sector</label>
+      <label>{{ _("Sector") }}</label>
       <input type="text" name="sector" placeholder="Technology">
     </div>
-    <button class="btn btn-primary" type="submit">Add to universe</button>
+    <button class="btn btn-primary" type="submit">{{ _("Add to universe") }}</button>
   </form>
 </div>
 
 <div class="section card">
-  <h2>Bulk upload tickers</h2>
+  <h2>{{ _("Bulk upload tickers") }}</h2>
   <p class="empty-detail" style="margin-top:-4px;margin-bottom:12px;">
-    Upload a plain .txt file — one ticker per line, comma-separated, or a mix of both.
-    Sector and company name are left blank on upload; run
-    <code>scripts/lookup_ticker_sectors.py</code> against the same file first if you want those filled in automatically.
+    {{ _("Upload a plain .txt file with one ticker per line, comma-separated, or both. Company name and sector are left blank on upload. Run {script} against the same file first to fill them automatically.", script="scripts/lookup_ticker_sectors.py") }}
   </p>
   <form method="post" action="{{ url_for('gui.universe_bulk_upload') }}" enctype="multipart/form-data" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
     <input type="file" name="ticker_file" accept=".txt" required>
-    <button class="btn btn-primary" type="submit">Upload</button>
+    <button class="btn btn-primary" type="submit">{{ _("Upload") }}</button>
   </form>
 </div>
 
 <div class="section card">
   <div class="page-header" style="margin-bottom:10px;">
-    <h2 style="margin:0;">Universe ({{ tickers|length }} shown)</h2>
+    <h2 style="margin:0;">{{ _("Universe ({count} shown)", count=tickers|length) }}</h2>
     <form method="get" style="display:flex;gap:8px;align-items:center;">
       <select name="sector" onchange="this.form.submit()">
-        <option value="">All sectors</option>
+        <option value="">{{ _("All sectors") }}</option>
         {% for s in sectors %}
-          <option value="{{ s }}" {% if s == selected_sector %}selected{% endif %}>{{ s }}</option>
+          <option value="{{ s }}" {% if s == selected_sector %}selected{% endif %}>{{ s|ui }}</option>
         {% endfor %}
       </select>
     </form>
@@ -67,24 +65,24 @@
   {% if tickers %}
     <div class="table-wrap">
       <table>
-        <tr><th>Ticker</th><th>Company</th><th>Sector</th><th>Market cap</th><th>Source</th><th>Actions</th></tr>
+        <tr><th>{{ _("Ticker") }}</th><th>{{ _("Company") }}</th><th>{{ _("Sector") }}</th><th>{{ _("Market cap") }}</th><th>{{ _("Source") }}</th><th>{{ _("Actions") }}</th></tr>
         {% for t in tickers %}
           <tr>
             <td class="mono">{{ t.ticker }}</td>
             <td>{{ t.company_name or "—" }}</td>
-            <td>{{ t.sector or "—" }}</td>
-            <td class="mono">{{ "$%.1fB"|format(t.market_cap / 1e9) if t.market_cap else "—" }}</td>
-            <td><span class="pill status-{{ 'complete' if t.source == 'auto' else 'queued' }}">{{ t.source }}</span></td>
+            <td>{{ t.sector|ui if t.sector else "—" }}</td>
+            <td class="mono">{{ "$%.1fB"|format(t.market_cap / 1000000000) if t.market_cap is not none else "—" }}</td>
+            <td><span class="pill status-{{ 'complete' if t.source == 'auto' else 'queued' }}">{{ t.source|ui }}</span></td>
             <td>
               <form method="post" action="{{ url_for('gui.universe_prioritize') }}" style="display:inline;">
                 <input type="hidden" name="ticker" value="{{ t.ticker }}">
                 <input type="hidden" name="data_type" value="price">
-                <button class="btn btn-sm" type="submit" title="Move to front of next price ingestion run">Prioritize</button>
+                <button class="btn btn-sm" type="submit" title="{{ _("Move to front of next price ingestion run") }}">{{ _("Prioritize") }}</button>
               </form>
               <form method="post" action="{{ url_for('gui.universe_force_refresh') }}" style="display:inline;">
                 <input type="hidden" name="ticker" value="{{ t.ticker }}">
                 <input type="hidden" name="data_type" value="price">
-                <button class="btn btn-sm" type="submit" title="Reset to pending, re-fetch next cron run">Force refresh</button>
+                <button class="btn btn-sm" type="submit" title="{{ _("Reset to pending, re-fetch next cron run") }}">{{ _("Force refresh") }}</button>
               </form>
             </td>
           </tr>
@@ -93,30 +91,30 @@
     </div>
   {% else %}
     <div class="empty-state">
-      <div class="empty-title">No tickers match this filter</div>
+      <div class="empty-title">{{ _("No tickers match this filter") }}</div>
     </div>
   {% endif %}
 </div>
 
 <div class="section card">
-  <h2>Recent universe changes</h2>
+  <h2>{{ _("Recent universe changes") }}</h2>
   {% if changes %}
     <div class="table-wrap">
       <table>
-        <tr><th>Date</th><th>Ticker</th><th>Change</th><th>Source</th><th>Detected by</th></tr>
+        <tr><th>{{ _("Date") }}</th><th>{{ _("Ticker") }}</th><th>{{ _("Change") }}</th><th>{{ _("Source") }}</th><th>{{ _("Detected by") }}</th></tr>
         {% for c in changes %}
           <tr>
             <td class="mono">{{ c.change_date }}</td>
             <td class="mono">{{ c.ticker }}</td>
-            <td><span class="pill status-{{ 'complete' if c.change_type == 'added' else 'failed' }}">{{ c.change_type }}</span></td>
-            <td>{{ c.source_index or "—" }}</td>
-            <td>{{ c.detected_by }}</td>
+            <td><span class="pill status-{{ 'complete' if c.change_type == 'added' else 'failed' }}">{{ c.change_type|ui }}</span></td>
+            <td>{{ c.source_index|ui if c.source_index else "—" }}</td>
+            <td>{{ c.detected_by|ui }}</td>
           </tr>
         {% endfor %}
       </table>
     </div>
   {% else %}
-    <div class="empty-state"><div class="empty-title">No changes logged yet</div></div>
+    <div class="empty-state"><div class="empty-title">{{ _("No changes logged yet") }}</div></div>
   {% endif %}
 </div>
 

@@ -14,14 +14,7 @@ from src.gui import queries
 
 
 class TestGetLatestFactorScores(unittest.TestCase):
-    """CONFIRMED (2026-07-14): factor_scores' PRIMARY KEY is (ticker,
-    score_date, run_id) — multiple manual re-runs on the same score_date
-    (common while iterating on Phase 2) create multiple rows per ticker.
-    run_id is a random UUID, not chronologically sortable, so the OLD
-    query (`WHERE score_date = MAX(score_date)`, no further dedup) could
-    return several rows for the same ticker mixed with stale data from
-    earlier same-day runs. Verifies the fix: joins to job_runs (which has
-    start_time) and keeps only the most-recent run per ticker."""
+    """Read one complete snapshot so reruns cannot mix old and new members."""
 
     def _fake_conn(self, rows=None):
         conn = MagicMock()
@@ -30,17 +23,16 @@ class TestGetLatestFactorScores(unittest.TestCase):
         conn.cursor.return_value.__enter__.return_value = cursor
         return conn, cursor
 
-    def test_query_deduplicates_by_latest_run_per_ticker(self):
+    def test_query_picks_one_completed_run(self):
         conn, cursor = self._fake_conn()
         queries.get_latest_factor_scores(conn, limit=25)
 
         executed_sql = cursor.execute.call_args[0][0]
         executed_params = cursor.execute.call_args[0][1]
 
-        self.assertIn("ROW_NUMBER()", executed_sql)
-        self.assertIn("PARTITION BY fs.ticker", executed_sql)
-        self.assertIn("JOIN job_runs", executed_sql)
-        self.assertIn("WHERE rn = 1", executed_sql)
+        self.assertIn("j.status = 'complete'", executed_sql)
+        self.assertIn("j.start_time DESC", executed_sql)
+        self.assertIn("JOIN latest USING (run_id, score_date)", executed_sql)
         self.assertEqual(executed_params, (25,))
 
     def test_default_limit_is_25(self):

@@ -1,66 +1,104 @@
 {% extends "base.html" %}
-{% block title %}Backtest Runner · Quant Fund System{% endblock %}
+{% from "_strategy.html" import description, timing with context %}
+{% block title %}{{ _("Backtest Runner") }} · {{ _("Quant Fund System") }}{% endblock %}
 {% block content %}
 
-<div class="page-header"><h1>Backtest Runner</h1></div>
-
-<div class="section card">
-  <h2>Queue a new backtest</h2>
-  <div class="hint" style="margin-bottom:14px;">Phase 10 (the year-segmented GitHub Actions execution engine) hasn't been built yet — this queues real rows for when it is. Nothing executes on submit.</div>
-  <form method="post" action="{{ url_for('gui.backtest_queue') }}">
-    <div class="grid grid-3">
-      <div class="field"><label>Run name</label><input type="text" name="run_name" placeholder="e.g. baseline-2019-2025"></div>
-      <div class="field"><label>Start date</label><input type="date" name="start_date" required></div>
-      <div class="field"><label>End date</label><input type="date" name="end_date" required></div>
-      <div class="field"><label>Correlation window (days)</label><input type="number" name="correlation_window" placeholder="60"></div>
-      <div class="field"><label>Exclusion threshold</label><input type="number" step="0.01" name="exclusion_threshold" placeholder="0.70"></div>
-      <div class="field"><label>Target vol</label><input type="number" step="0.01" name="target_vol" placeholder="0.15"></div>
-      <div class="field"><label>Sector cap</label><input type="number" step="0.01" name="sector_cap" placeholder="0.15"></div>
-      <div class="field"><label>Stop-loss threshold</label><input type="number" step="0.01" name="stop_loss_threshold" placeholder="-0.25"></div>
-      <div class="field"><label>Transaction cost (bps)</label><input type="number" name="transaction_cost_bps" placeholder="10"></div>
+<div class="page-header"><h1>{{ _("Backtest Runner") }}</h1><a class="btn" href="{{ url_for('gui.strategy_form') }}">＋ {{ _("New strategy") }}</a></div>
+<div class="research">
+<section class="section card">
+  <h2>{{ _("Run backtest") }}</h2>
+  <form method="post" action="{{ url_for('gui.backtest_run') }}" data-wait="{{ _('Calculating daily rankings…') }}"
+        onsubmit="const run = this.querySelector('button[type=submit]'); run.disabled=true; run.textContent=this.dataset.wait">
+    {% set selected = request.form.get('strategy_id',request.args.get('strategy','prior-top1')) %}
+    <div class="grid grid-2">
+      <div class="field"><label for="strategy_id">{{ _("Strategy") }}</label>
+        <select name="strategy_id" id="strategy_id" required onchange="showSelection(this)">
+          {% for s in strategies %}<option value="{{ s.id }}" {% if selected == s.id %}selected{% endif %}>{{ s.name }} · #{{ s.pick_rank }} · {{ s.allocation_pct }}%</option>{% endfor %}
+        </select>
+      </div>
+      <div class="field"><label for="run_name">{{ _("Run name") }} · {{ _("Optional") }}</label><input id="run_name" name="run_name" maxlength="80" value="{{ request.form.get('run_name','') }}"></div>
     </div>
-    <label style="display:flex;align-items:center;gap:8px;margin:10px 0 16px 0;">
-      <input type="checkbox" name="is_holdout_run" style="width:auto;">
-      <span>This is the reserved holdout run (only run this once, per DESIGN.md §8.6)</span>
-    </label>
-    <button class="btn btn-primary" type="submit">Queue backtest</button>
+    {% for s in strategies %}
+    <div class="selected-strategy" data-key="{{ s.id }}" {% if selected != s.id %}hidden{% endif %}>
+      <strong>{{ timing(s) }}</strong>
+      <p class="strategy-description">{{ description(s) }}</p>
+    </div>
+    {% endfor %}
+    <script>
+      function showSelection(input) {
+        document.querySelectorAll('.selected-strategy').forEach(item => item.hidden = item.dataset.key !== input.value);
+      }
+      showSelection(document.getElementById('strategy_id'));
+    </script>
+    <div class="grid grid-3">
+      <div class="field"><label for="start_date">{{ _("Start date") }}</label><input id="start_date" name="start_date" type="date" value="{{ request.form.get('start_date',default_start or '') }}" required></div>
+      <div class="field"><label for="end_date">{{ _("End date") }}</label><input id="end_date" name="end_date" type="date" value="{{ request.form.get('end_date',history.last or '') }}" required></div>
+      <div class="field"><label for="factors">{{ _("ML inputs") }}</label>
+        <select id="factors" name="factors"><option value="all">{{ _("All four factors") }}</option><option value="price" {% if request.form.get('factors') == 'price' %}selected{% endif %}>{{ _("Momentum and low volatility only") }}</option></select>
+      </div>
+      <div><label for="capital">{{ _("Initial capital (USD)") }}</label><input id="capital" name="capital" type="number" min="1" max="1000000000000" step="0.01" value="{{ request.form.get('capital',100000) }}" required></div>
+      <div><label for="volume_pct">{{ _("Maximum entry size (% of previous volume)") }}</label><input id="volume_pct" name="volume_pct" type="number" min="0.01" max="100" step="0.01" value="{{ request.form.get('volume_pct',1) }}" required></div>
+    </div>
+    <div class="bt-line">
+      <strong>{{ _("Execution costs") }}</strong>
+      {% for key, title, fee, slip in [('zero', _('Zero cost'), 0, 0), ('base', _('Base case'), 0.11, 1), ('stress', _('Stress test'), 0.11, 3)] %}
+      <button type="button" class="btn btn-sm" data-preset="{{ key }}"
+              onclick="const f=this.form.elements; f.fee_bps.value=f.sell_fee_bps.value={{ fee }}; f.minimum_fee.value=0; f.slippage_bps.value={{ slip }}">{{ title }}</button>
+      {% endfor %}
+    </div>
+    <div class="grid grid-4">
+      {% for key, title, initial, upper in [
+        ('fee_bps', _('Buy fee (bps)'), 0.11, 1000),
+        ('sell_fee_bps', _('Sell fee (bps)'), request.form.get('fee_bps',0.11), 1000),
+        ('minimum_fee', _('Minimum fee per order (USD)'), 0, 1000000),
+        ('slippage_bps', _('Slippage per side (bps)'), 1, 1000)] %}
+      <div><label for="{{ key }}">{{ title }}</label><input id="{{ key }}" name="{{ key }}" type="number" min="0" max="{{ upper }}" step="0.01" value="{{ request.form.get(key,initial) }}" required></div>
+      {% endfor %}
+    </div>
+    <p class="bt-note">{{ _("Presets are estimates. Orders use the previous close and volume. Cash can reduce the fill. Exits sell the entire position.") }}</p>
+    <p>{{ _("Backtests and daily rankings share the same rolling model. Backtests recompute historical signals. A missing rank on the previous trading day prevents new entries, even at the close. Whole shares only. One basis point is 0.01%.") }}</p>
+    <p class="bt-note">{{ _("An unfinished position is valued at the final close and excluded from the win rate.") }}</p>
+    <p class="bt-note">{{ _("Monthly retraining uses up to 36 months with realized 21-session returns. At least 12 mature months are required. Earlier sessions stay in cash.") }}</p>
+    <p class="bt-note">{{ _("Using today’s stock list and sectors throughout history creates survivorship bias. Revised historical data can also affect results.") }}</p>
+    {% if history and history.last %}<p class="bt-note">{{ _("Local price history") }} · {{ history.first }} → {{ history.last }} · {{ history.tickers }} {{ _("stocks") }}</p>{% endif %}
+    <button type="submit" class="btn btn-primary">{{ _("Run backtest") }}</button>
   </form>
-</div>
+</section>
 
-<div class="section card">
-  <h2>Runs</h2>
+<section class="section card">
+  <h2>{{ _("Runs") }}</h2>
   {% if runs %}
     <div class="table-wrap">
       <table>
-        <tr><th>ID</th><th>Name</th><th>Range</th><th>Status</th><th>Progress</th><th>Holdout?</th></tr>
+        <tr><th>{{ _("Name") }}</th><th>{{ _("Range") }}</th><th>{{ _("Status") }}</th><th>{{ _("Total return") }}</th><th>{{ _("Max drawdown") }}</th><th></th></tr>
         {% for r in runs %}
-          <tr>
-            <td class="mono">{{ r.backtest_id }}</td>
-            <td>{{ r.run_name }}</td>
-            <td class="mono">{{ r.start_date }} &rarr; {{ r.end_date }}</td>
-            <td><span class="pill status-{{ r.status }}"><span class="pill-dot"></span>{{ r.status }}</span></td>
-            <td class="mono">{{ "%.0f%%"|format(r.progress_pct) if r.progress_pct is not none else "0%" }}</td>
-            <td>{{ "yes" if r.is_holdout_run else "no" }}</td>
-          </tr>
+        <tr>
+          <td>{{ r.run_name }}</td>
+          <td class="mono">{{ r.start_date }} → {{ r.end_date }}</td>
+          <td>{{ r.status|ui }}</td>
+          {% if r.summary %}
+            <td class="mono">{{ "%+.2f%%"|format(r.summary.total_return) }}</td>
+            <td class="mono">{{ "%.2f%%"|format(r.summary.drawdown) }}</td>
+            <td><a class="btn btn-sm" href="{{ url_for('gui.backtest_result',run_id=r.backtest_id) }}">{{ _("View results") }} →</a></td>
+          {% else %}<td colspan="3">{{ _("Legacy entry without a strategy. Start a new run above.") }}</td>{% endif %}
+        </tr>
         {% endfor %}
       </table>
     </div>
-  {% else %}
-    <div class="empty-state"><div class="empty-title">No backtests queued yet</div></div>
-  {% endif %}
-</div>
-
+  {% else %}<p class="bt-note">{{ _("No runs yet") }}</p>{% endif %}
+</section>
+{% if experiment_log %}
 <div class="section card">
-  <h2>Experiment log</h2>
+  <h2>{{ _("Experiment log") }}</h2>
   {% if experiment_log %}
     <div class="table-wrap">
       <table>
-        <tr><th>Experiment</th><th>Backtest ID</th><th>Holdout?</th><th>Created</th><th>Notes</th></tr>
+        <tr><th>{{ _("Experiment") }}</th><th>{{ _("Backtest ID") }}</th><th>{{ _("Holdout?") }}</th><th>{{ _("Created") }}</th><th>{{ _("Notes") }}</th></tr>
         {% for e in experiment_log %}
           <tr>
             <td class="mono">{{ e.experiment_id }}</td>
             <td class="mono">{{ e.backtest_id }}</td>
-            <td>{{ "yes" if e.is_holdout_run else "no" }}</td>
+            <td>{{ ('yes' if e.is_holdout_run else 'no')|ui }}</td>
             <td class="mono">{{ e.created_at.strftime('%Y-%m-%d %H:%M') if e.created_at else "—" }}</td>
             <td>{{ e.notes or "—" }}</td>
           </tr>
@@ -68,8 +106,10 @@
       </table>
     </div>
   {% else %}
-    <div class="empty-state"><div class="empty-title">No experiments logged yet</div></div>
+    <div class="empty-state"><div class="empty-title">{{ _("No experiments logged yet") }}</div></div>
   {% endif %}
 </div>
 
+{% endif %}
+</div>
 {% endblock %}

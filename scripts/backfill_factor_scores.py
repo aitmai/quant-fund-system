@@ -1,14 +1,8 @@
 """
-Retroactive factor-score backfill — Phase 3 (Stage 3 ML Ranking) prep.
+Optional weekly factor snapshots for historical inspection.
 
-DESIGN.md §13 Phase 3 flags this as the faster alternative to waiting 3
-real-time years for factor_scores history to accumulate: Stage 2's
-z-scores can be computed retroactively over price/fundamentals history
-already ingested, using the SAME point-in-time-correct code path
-(as_of-parameterized) real weekly cron runs already use — see
-src/scoring/data_fetch.py's as_of handling and DESIGN.md §8.2. No new
-scoring logic here; this just drives run_factor_scoring.run() across
-many historical dates instead of just today.
+Uses the same session-based factor calculation as the GUI. Daily ranking
+and backtests recompute from market data and do not require this cache.
 
 KNOWN LIMITATION (accepted for v1, decided 2026-07-14): scores against
 TODAY's active universe applied retroactively, not actual historical S&P
@@ -44,15 +38,14 @@ load_dotenv()
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring import run_factor_scoring
+from src.scoring.market import closed_session
+from src.scoring.point_in_time import sessions
 
 BACKFILL_TRIGGERED_BY = "backfill"
 
 
 def weekly_mondays(start: date, end: date):
-    """Every Monday from start to end inclusive — matches the weekly
-    cadence real Stage 2 cron runs use, so backfilled history has the
-    same date spacing live data will eventually have. If start itself
-    isn't a Monday, begins from the first Monday on/after it."""
+    """Monday candidates before filtering for exchange holidays."""
     days_until_monday = (7 - start.weekday()) % 7
     current = start if start.weekday() == 0 else start + timedelta(days=days_until_monday)
     dates = []
@@ -111,17 +104,20 @@ def main() -> int:
                     "price/fundamentals history (Phase 3 prep)."
     )
     parser.add_argument("--years", type=float, default=3.0,
-                         help="How many years back from --end (default 3, matches min_training_history_years)")
+                         help="How many years back from --end (default 3, weekly snapshots)")
     parser.add_argument("--start", default=None, help="YYYY-MM-DD; overrides --years if given")
-    parser.add_argument("--end", default=None, help="YYYY-MM-DD; defaults to today")
+    parser.add_argument("--end", default=None, help="YYYY-MM-DD; defaults to the last closed session")
     args = parser.parse_args()
 
-    end = date.fromisoformat(args.end) if args.end else date.today()
+    last = closed_session()
+    end = min(date.fromisoformat(args.end), last) if args.end else last
     start = date.fromisoformat(args.start) if args.start else end - timedelta(days=int(args.years * 365))
 
     conn = get_connection()
     try:
-        all_dates = weekly_mondays(start, end)
+        candidates = weekly_mondays(start, end)
+        trading = set(sessions(start, end).date) if candidates else set()
+        all_dates = [d for d in candidates if d in trading]
         already_done = already_backfilled_dates(conn)
         remaining = [d for d in all_dates if d not in already_done]
 

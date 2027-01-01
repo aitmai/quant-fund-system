@@ -138,7 +138,7 @@ class SECEdgarProvider:
         except ValueError as exc:
             raise PriceProviderError(f"EDGAR returned non-JSON for CIK {cik}: {exc}", retryable=True)
 
-    def fetch_fundamentals(self, ticker: str, cik: str, conn=None) -> List[FundamentalsRow]:
+    def fetch_fundamentals(self, ticker: str, cik: str, conn=None, *, class_facts=None) -> List[FundamentalsRow]:
         """One call to EDGAR's companyfacts endpoint, then a lot of
         merging: XBRL facts arrive as one flat list PER CONCEPT (not per
         period like FMP's rows), so this pivots by period end-date first,
@@ -148,8 +148,11 @@ class SECEdgarProvider:
         `conn` is optional and only used for the market-cap join (EV/EBITDA,
         FCF yield need shares × price from this system's own price_history).
         Pass None to skip those two fields entirely (e.g. in isolated tests).
+        Optional class_facts maps (report date, filing date) to share-class
+        (weighted shares, EPS) from the same original inline XBRL filing.
         """
         facts = self._fetch_company_facts(cik)
+        facts, filed_dates = _original_reports(facts)
         us_gaap = facts.get("facts", {}).get("us-gaap", {})
         dei = facts.get("facts", {}).get("dei", {})
 
@@ -198,12 +201,13 @@ class SECEdgarProvider:
             shares_source = "dei"
         else:
             shares_source = "none found"
+        weighted_shares = _collect_duration_facts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)
         if not shares_by_period:
             # Weighted-average is a DURATION concept, not instant — approximates
             # a point-in-time count but isn't one. Used only because nothing
             # more precise was found; flagged via shares_source so it's
             # traceable if the resulting market cap looks off.
-            shares_by_period = _collect_duration_facts(us_gaap, _SHARES_OUTSTANDING_WEIGHTED_AVG_TAGS)
+            shares_by_period = weighted_shares
             shares_source = "weighted-average (approximate)"
         if not shares_by_period:
             shares_source = "none found"
@@ -251,25 +255,26 @@ class SECEdgarProvider:
 
         for report_date_str in report_dates:
             net_income = net_income_by_period.get(report_date_str)
-            equity = _nearest(equity_by_period, report_date_str)
-            liabilities = _nearest(liabilities_by_period, report_date_str)
-            cash = _nearest(cash_by_period, report_date_str)
-            # NOTE (confirmed 2026-07-13, ~30 tickers across every sector):
-            # these four used to look up via exact-match .get(report_date_str),
-            # unlike equity/liabilities/cash above which use _nearest(). XBRL
-            # concepts within the SAME filing don't always share identical
-            # end-dates (dimensional/segment reporting quirks), so exact match
-            # was systematically failing here even when the data existed a day
-            # or two off — exactly why debt_equity (built from the _nearest()
-            # fields) kept working while ev_ebitda/fcf_yield (built from these)
-            # kept failing for every single period, with no company-specific
-            # pattern to it.
-            op_income = _nearest(operating_income_by_period, report_date_str)
-            depreciation = _nearest(depreciation_by_period, report_date_str)
-            op_cash_flow = _nearest(operating_cash_flow_by_period, report_date_str)
-            capex = _nearest(capex_by_period, report_date_str)
-            eps = _nearest(eps_by_period, report_date_str)
-            shares = _nearest_shares(shares_by_period, report_date_str)
+            # Original reports have already been aligned within one accession.
+            # Never silently import a value from a different filing.
+            lookup = dict.get if filed_dates else _nearest
+            equity = lookup(equity_by_period, report_date_str)
+            liabilities = lookup(liabilities_by_period, report_date_str)
+            cash = lookup(cash_by_period, report_date_str)
+            op_income = lookup(operating_income_by_period, report_date_str)
+            depreciation = lookup(depreciation_by_period, report_date_str)
+            op_cash_flow = lookup(operating_cash_flow_by_period, report_date_str)
+            capex = lookup(capex_by_period, report_date_str)
+            eps = lookup(eps_by_period, report_date_str)
+            if filed_dates:
+                shares = shares_by_period.get(report_date_str) or weighted_shares.get(report_date_str)
+                period_key = (date.fromisoformat(report_date_str), filed_dates[report_date_str])
+                if class_facts and period_key in class_facts:
+                    class_shares, class_eps = class_facts[period_key]
+                    shares = class_shares or shares
+                    eps = class_eps if class_eps is not None else eps
+            else:
+                shares = _nearest_shares(shares_by_period, report_date_str)
 
             roe = _safe_divide(net_income, equity)
             debt_equity = _safe_divide(liabilities, equity)  # broad definition: total liabilities / equity
@@ -284,8 +289,8 @@ class SECEdgarProvider:
                 market_cap, cap_reason = _lookup_market_cap(price_index, report_date_str, shares)
             market_cap_failure_reasons[cap_reason] += 1
 
-            interest_expense = _nearest(interest_expense_by_period, report_date_str)
-            income_tax = _nearest(income_tax_by_period, report_date_str)
+            interest_expense = lookup(interest_expense_by_period, report_date_str)
+            income_tax = lookup(income_tax_by_period, report_date_str)
 
             ebitda = None
             if op_income is not None:
@@ -327,7 +332,9 @@ class SECEdgarProvider:
 
             if eps is not None:
                 eps_history.append((report_date_str, eps))
-            earnings_variance = _trailing_eps_stdev(eps_history, report_date_str)
+            known_eps = [(d, v) for d, v in eps_history
+                         if not filed_dates or filed_dates[d] <= filed_dates[report_date_str]]
+            earnings_variance = _trailing_eps_stdev(known_eps, report_date_str)
 
             try:
                 report_date_obj = datetime.fromisoformat(report_date_str[:10]).date()
@@ -338,7 +345,7 @@ class SECEdgarProvider:
                 FundamentalsRow(
                     ticker=ticker,
                     report_date=report_date_obj,
-                    filed_date=report_date_obj,  # EDGAR doesn't give a clean per-metric filed date in this view; see note below
+                    filed_date=filed_dates.get(report_date_str, report_date_obj),
                     roe=roe,
                     ev_ebitda=ev_ebitda,
                     fcf_yield=fcf_yield,
@@ -356,10 +363,56 @@ class SECEdgarProvider:
         return results
 
 
+def _original_reports(payload):
+    """Select first-filed 10-Q/K period facts, excluding subsequent revisions.
+
+    Comparative figures reported in a later year's filing must not update
+    earlier observations. Match cover-page shares only within that filing.
+    Undated legacy payloads retain placeholder dates and are never eligible.
+    """
+    reports = {}
+    dated = False
+    for ns in ("us-gaap", "dei"):
+        for tag, concept in payload.get("facts", {}).get(ns, {}).items():
+            for unit, entries in concept.get("units", {}).items():
+                for item in entries:
+                    dated |= "filed" in item
+                    if (item.get("form") not in ("10-K", "10-Q") or not item.get("accn")
+                            or item.get("val") is None or unit not in ("USD", "USD/shares", "shares")):
+                        continue
+                    try:
+                        end = date.fromisoformat(item["end"])
+                        filed = date.fromisoformat(item["filed"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if end <= filed:
+                        reports.setdefault((filed, item["accn"]), []).append((ns, tag, unit, end, item))
+    if not dated:
+        return payload, {}
+    selected = {"us-gaap": {}, "dei": {}}
+    dates = {}
+    for (filed, _), records in sorted(reports.items()):
+        period = max((end for ns, tag, _, end, _ in records
+                      if ns == "us-gaap" and tag in _NET_INCOME_TAGS + _EQUITY_TAGS), default=None)
+        if not period or period >= filed or period.isoformat() in dates:
+            continue
+        key = period.isoformat()
+        dates[key] = filed
+        # Shorter durations (a reported quarter vs year-to-date) take precedence.
+        for ns, tag, unit, end, item in sorted(records, key=lambda r: r[-1].get("start", "")):
+            if end != period and not (ns == "dei" and tag in _SHARES_OUTSTANDING_DEI_TAGS
+                                      and 0 <= (end - period).days <= 45):
+                continue
+            units = selected[ns].setdefault(tag, {"units": {}})["units"]
+            units.setdefault(unit, []).append(dict(item, end=key))
+    return {"facts": selected}, dates
+
+
 def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:
     """Duration concepts (income statement items) have start+end dates.
     Keyed by `end` date — the period's closing date, used as this
     system's report_date anchor."""
+    combined = {}
     for tag in candidate_tags:
         concept = taxonomy.get(tag)
         if not concept:
@@ -371,9 +424,9 @@ def _collect_duration_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, 
                 val = entry.get("val")
                 if end is not None and val is not None:
                     by_period[end] = val
-        if by_period:
-            return by_period
-    return {}
+        for day, value in by_period.items():
+            combined.setdefault(day, value)
+    return combined
 
 
 def _collect_instant_facts(taxonomy: dict, candidate_tags: tuple) -> Dict[str, float]:

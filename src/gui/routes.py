@@ -10,26 +10,26 @@ Write actions are deliberately limited to what's safely supported today:
   - Universe: manual ticker add, force-refresh/prioritize (cheap metadata
     writes only — they influence what the next cron run picks up first,
     they do NOT trigger a fetch inline).
-  - Pipeline Runner: "Run now" for factor scoring only, since it's the
-    one stage fast enough to run synchronously inside an HTTP request
-    without hitting Render's request timeout or racing the hourly
-    ingestion cron over shared budget/state.
-  - Backtest Runner: "Run backtest" queues real backtest_runs +
-    backtest_segments rows; it does not execute anything, since Phase 10's
-    actual backtest engine doesn't exist yet.
+  - Pipeline Runner: synchronous factor scoring and inference with the
+    same rolling model used by the historical simulator.
+  - Backtests run locally and write only to isolated simulation tables.
 Every other button in the wireframe (Approve exit, Hedge actions, Pipeline
 config-panel edits) renders per spec but is marked "not yet enabled" in
 the template rather than silently doing nothing — see each template's
 `{% if not ... %}` disabled-state blocks.
 """
 
-from datetime import date, datetime
+from datetime import date, timedelta
+from urllib.parse import unquote, urlsplit
 
-from flask import Blueprint, flash, g, redirect, render_template, request, url_for
+from flask import Blueprint, abort, current_app, flash, g, redirect, render_template, request, url_for
 
 from src.gui import queries
+from src.backtest import InputError
+from src.backtest.engine import Settings
 from src.universe.construct_universe import parse_bare_ticker_list, upload_manual_tickers
 from src.gui.db import DatabaseUnavailable, get_db_connection
+from src.gui.i18n import LOCALE_COOKIE, SUPPORTED_LOCALES, display_value, format_scoring_summary, translate as _
 from src.job_run import JobRun
 
 gui_bp = Blueprint("gui", __name__, template_folder="templates", static_folder="static")
@@ -43,8 +43,34 @@ NAV_ITEMS = [
     ("gui.exit_signals", "Exit signals"),
     ("gui.hedge", "Hedge"),
     ("gui.portfolio_risk", "Portfolio risk"),
+    ("gui.strategies", "Strategies"),
     ("gui.backtest", "Backtest"),
 ]
+
+
+@gui_bp.route("/language", methods=["POST"])
+def set_language():
+    locale = request.form.get("locale")
+    if locale not in SUPPORTED_LOCALES:
+        abort(400)
+    target = request.form.get("next", "/")
+    decoded = unquote(unquote(target))
+    try:
+        parts = urlsplit(decoded)
+        safe = (
+            not parts.scheme and not parts.netloc
+            and decoded.startswith("/") and not decoded.startswith("//")
+            and "\\" not in decoded
+            and not any(ord(c) < 32 or ord(c) == 127 for c in decoded)
+        )
+    except ValueError:
+        safe = False
+    response = redirect(target if safe else url_for("gui.dashboard"), code=303)
+    response.set_cookie(
+        LOCALE_COOKIE, locale, max_age=365 * 24 * 60 * 60,
+        httponly=True, samesite="Lax", secure=request.is_secure,
+    )
+    return response
 
 
 def get_db():
@@ -62,7 +88,12 @@ def close_db(exception=None):
 
 @gui_bp.app_errorhandler(DatabaseUnavailable)
 def handle_db_unavailable(error):
-    return render_template("error.html", nav_items=NAV_ITEMS, message=str(error)), 503
+    message = str(error)
+    if message == "DATABASE_URL is not set. See .env.example.":
+        message = _(message)
+    elif message.startswith("Could not connect to PostgreSQL: "):
+        message = _("Could not connect to PostgreSQL: {details}", details=message.split(": ", 1)[1])
+    return render_template("error.html", nav_items=NAV_ITEMS, message=message), 503
 
 
 # ---------------------------------------------------------------- 11.1 Dashboard
@@ -113,12 +144,12 @@ def universe_add():
     conn = get_db()
     ticker = request.form.get("ticker", "")
     if not ticker.strip():
-        flash("Enter a ticker symbol.", "error")
+        flash(_("Enter a ticker symbol."), "error")
         return redirect(url_for("gui.universe"))
     queries.add_manual_ticker(
         conn, ticker, request.form.get("company_name"), request.form.get("sector")
     )
-    flash(f"Added {ticker.strip().upper()} to the universe.", "success")
+    flash(_("Added {ticker} to the universe.", ticker=ticker.strip().upper()), "success")
     return redirect(url_for("gui.universe"))
 
 
@@ -139,25 +170,24 @@ def universe_bulk_upload():
     conn = get_db()
     uploaded_file = request.files.get("ticker_file")
     if not uploaded_file or not uploaded_file.filename:
-        flash("Choose a .txt file of tickers to upload.", "error")
+        flash(_("Choose a .txt file of tickers to upload."), "error")
         return redirect(url_for("gui.universe"))
 
     try:
         text = uploaded_file.read().decode("utf-8")
     except UnicodeDecodeError:
-        flash("Could not read that file as text — make sure it's a plain .txt file.", "error")
+        flash(_("Could not read that file as text — make sure it's a plain .txt file."), "error")
         return redirect(url_for("gui.universe"))
 
     tickers = parse_bare_ticker_list(text)
     if not tickers:
-        flash("No tickers found in that file.", "error")
+        flash(_("No tickers found in that file."), "error")
         return redirect(url_for("gui.universe"))
 
     result = upload_manual_tickers(conn, [{"ticker": t} for t in tickers], run_type="manual", triggered_by="gui")
     flash(
-        f"Uploaded {result['added']} ticker(s) from {uploaded_file.filename}. "
-        f"Sector/company name left blank — run scripts/lookup_ticker_sectors.py "
-        f"to enrich them.",
+        _("Uploaded {count} ticker(s) from {filename}. Sector/company name left blank — run scripts/lookup_ticker_sectors.py to enrich them.",
+          count=result["added"], filename=uploaded_file.filename),
         "success",
     )
     return redirect(url_for("gui.universe"))
@@ -167,7 +197,8 @@ def universe_bulk_upload():
 def universe_prioritize():
     conn = get_db()
     queries.prioritize_ticker(conn, request.form["ticker"], request.form["data_type"])
-    flash(f"{request.form['ticker'].upper()} moved to the front of the next {request.form['data_type']} run.", "success")
+    flash(_("{ticker} moved to the front of the next {data_type} run.",
+            ticker=request.form["ticker"].upper(), data_type=display_value(request.form["data_type"])), "success")
     return redirect(url_for("gui.universe"))
 
 
@@ -175,7 +206,7 @@ def universe_prioritize():
 def universe_force_refresh():
     conn = get_db()
     queries.force_refresh_ticker(conn, request.form["ticker"], request.form["data_type"])
-    flash(f"{request.form['ticker'].upper()} reset to pending — will re-fetch next cron run.", "success")
+    flash(_("{ticker} reset to pending — will re-fetch next cron run.", ticker=request.form["ticker"].upper()), "success")
     return redirect(url_for("gui.universe"))
 
 
@@ -189,24 +220,45 @@ def pipeline():
         nav_items=NAV_ITEMS,
         stages=queries.get_pipeline_stage_status(conn),
         runs=queries.get_pipeline_runs(conn, limit=30),
+        rankings=queries.get_latest_ml_rankings(conn),
         latest_scores=queries.get_latest_factor_scores(conn),
     )
 
 
 @gui_bp.route("/pipeline/run-factor-scoring", methods=["POST"])
 def pipeline_run_factor_scoring():
-    """The one stage safe to run synchronously inside a web request — see
-    module docstring for why the others aren't wired this way yet."""
     conn = get_db()
     from src.scoring import run_factor_scoring as run_factor_scoring_module
 
     try:
         with JobRun(conn, stage="factor_scoring", run_type="manual", triggered_by="gui") as job:
             summary = run_factor_scoring_module.run(conn, job=job)
-        flash(f"Factor scoring complete: {summary}", "success")
-    except Exception as exc:
-        flash(f"Factor scoring failed: {exc}", "error")
+        flash(_("Factor scoring complete: {summary}", summary=format_scoring_summary(summary)), "success")
+    except InputError as exc:
+        flash(_(str(exc)), "error")
+    except Exception:
+        current_app.logger.exception("Factor scoring failed")
+        flash(_("Factor scoring failed. Check the run history for details."), "error")
     return redirect(url_for("gui.pipeline"))
+
+
+@gui_bp.route("/pipeline/run-ml-ranking", methods=["POST"])
+def pipeline_run_ml_ranking():
+    from src.scoring import ml_ranking
+
+    conn = get_db()
+    try:
+        result = ml_ranking.run(conn, None, run_type="manual", triggered_by="gui")
+    except ml_ranking.RankingUnavailable as exc:
+        flash(_(str(exc)), "error")
+    except Exception:
+        current_app.logger.exception("ML ranking failed")
+        flash(_("ML ranking failed. Check the run history for details."), "error")
+    else:
+        flash(_("Ranked {count} stocks for {day} using model {model}.",
+                count=len(result.scores), day=result.score_date,
+                model=result.model_version), "success")
+    return redirect(url_for("gui.pipeline"), code=303)
 
 
 # ---------------------------------------------------------------- 11.5 Positions & Trades
@@ -267,51 +319,85 @@ def portfolio_risk():
     )
 
 
-# ---------------------------------------------------------------- 11.9 Backtest Runner
+# ---------------------------------------------------------------- Strategy library and historical execution
+
+@gui_bp.route("/strategies", methods=["GET", "POST"])
+def strategies():
+    # Keep old edit links and form submissions working.
+    if request.args.get("edit") or request.method == "POST":
+        return strategy_form(request.args.get("edit") or None)
+    return render_template("strategies.html", nav_items=NAV_ITEMS, strategies=queries.get_strategies(get_db()))
+
+
+@gui_bp.route("/strategies/new", methods=["GET", "POST"])
+@gui_bp.route("/strategies/<edit_id>/edit", methods=["GET", "POST"])
+def strategy_form(edit_id=None):
+    conn = get_db()
+    editing = None
+    if edit_id:
+        editing = queries.get_strategy(conn, edit_id)
+        if not editing:
+            abort(404)
+    if request.method == "POST":
+        from src.backtest.service import create_strategy
+
+        try:
+            key = create_strategy(conn, request.form, edit_id=edit_id)
+        except InputError as exc:
+            flash(_(str(exc)), "error")
+        else:
+            flash(_("Strategy saved."), "success")
+            return redirect(url_for("gui.strategies", _anchor=f"strategy-{key}"), code=303)
+    return render_template("strategy_form.html", nav_items=NAV_ITEMS, editing=editing,
+                           fields=request.form if request.method == "POST" else editing or {})
+
 
 @gui_bp.route("/backtest")
 def backtest():
     conn = get_db()
+    history = queries.get_history_range(conn)
+    default_start = history["last"] - timedelta(days=364) if history and history["last"] else None
     return render_template(
-        "backtest.html",
-        nav_items=NAV_ITEMS,
-        runs=queries.get_backtest_runs(conn),
+        "backtest.html", nav_items=NAV_ITEMS, history=history, default_start=default_start,
+        strategies=queries.get_strategies(conn), runs=queries.get_backtest_runs(conn),
         experiment_log=queries.get_backtest_experiment_log(conn),
     )
 
 
 @gui_bp.route("/backtest/queue", methods=["POST"])
-def backtest_queue():
+@gui_bp.route("/backtest/run", methods=["POST"])
+def backtest_run():
+    from src.backtest.service import execute
+
     conn = get_db()
     try:
-        start = date.fromisoformat(request.form["start_date"])
-        end = date.fromisoformat(request.form["end_date"])
-    except (KeyError, ValueError):
-        flash("Enter valid start and end dates.", "error")
-        return redirect(url_for("gui.backtest"))
+        settings = Settings.parse(request.form)
+        run_id = execute(conn, settings)
+    except InputError as exc:
+        flash(_(str(exc)), "error")
+    except Exception:
+        current_app.logger.exception("Backtest failed")
+        flash(_("Backtest failed. Check the server log for details."), "error")
+    else:
+        return redirect(url_for("gui.backtest_result", run_id=run_id), code=303)
+    return backtest()
 
-    config_snapshot = {
-        "correlation_window": request.form.get("correlation_window"),
-        "exclusion_threshold": request.form.get("exclusion_threshold"),
-        "target_vol": request.form.get("target_vol"),
-        "sector_cap": request.form.get("sector_cap"),
-        "stop_loss_threshold": request.form.get("stop_loss_threshold"),
-        "transaction_cost_bps": request.form.get("transaction_cost_bps"),
-    }
-    is_holdout = request.form.get("is_holdout_run") == "on"
 
-    import json
-    backtest_id = queries.queue_backtest_run(
-        conn,
-        run_name=request.form.get("run_name") or f"backtest-{datetime.now():%Y%m%d-%H%M}",
-        start_date=start,
-        end_date=end,
-        config_snapshot=json.dumps(config_snapshot),
-        is_holdout_run=is_holdout,
+@gui_bp.route("/backtest/<run_id>")
+def backtest_result(run_id):
+    try:
+        day = date.fromisoformat(request.args["signal"]) if request.args.get("signal") else None
+    except ValueError:
+        abort(400)
+    result = queries.get_backtest_result(get_db(), run_id, day)
+    if not result:
+        abort(404)
+    run, days, orders, signal_day, signals, signal_dates = result
+    nav = [run["config_snapshot"]["capital"]] + [float(d["total_nav"]) for d in days]
+    low, high = min(nav), max(nav)
+    points = " ".join(f"{i*1000/(len(nav)-1):.2f},{150-140*(n-low)/(high-low or 1):.2f}"
+                      for i, n in enumerate(nav))
+    return render_template(
+        "backtest_result.html", nav_items=NAV_ITEMS, run=run, days=days, signal_day=signal_day,
+        signals=signals, signal_dates=signal_dates, orders=orders, points=points, low=low, high=high,
     )
-    flash(
-        f"Queued {backtest_id} ({start} \u2192 {end}). No execution engine is running yet "
-        f"(Phase 10) — this reserves the run for when it is.",
-        "success",
-    )
-    return redirect(url_for("gui.backtest"))

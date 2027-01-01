@@ -87,7 +87,7 @@ def fetch_latest_fundamentals(conn, as_of: Optional[date] = None) -> pd.DataFram
                 SELECT ticker, report_date, filed_date, roe, ev_ebitda,
                        fcf_yield, debt_equity, earnings_variance
                 FROM fundamentals
-                WHERE filed_date <= %s
+                WHERE filed_date < %s AND filed_date > report_date
                 ORDER BY ticker, filed_date ASC
                 """,
                 (as_of,),

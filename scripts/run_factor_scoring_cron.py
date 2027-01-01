@@ -1,5 +1,5 @@
 """
-Factor scoring cron entrypoint — DESIGN.md §3 Stage 2, §7 ("Weekly cron").
+Factor scoring cron entrypoint — DESIGN.md §3 Stage 2, §7 ("Daily cron").
 
 Usage:
     python scripts/run_factor_scoring_cron.py                     # cron
@@ -24,10 +24,10 @@ from src.scoring import run_factor_scoring
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Run weekly factor scoring (momentum, low-vol, quality, value).")
+    parser = argparse.ArgumentParser(description="Run daily factor scoring (momentum, low-vol, quality, value).")
     parser.add_argument("--manual", action="store_true")
     parser.add_argument("--triggered-by", default=None)
-    parser.add_argument("--score-date", default=None, help="YYYY-MM-DD; defaults to today (mainly for backtest/manual re-runs)")
+    parser.add_argument("--score-date", default=None, help="YYYY-MM-DD; defaults to the last closed session (mainly for backtest/manual re-runs)")
     args = parser.parse_args()
 
     run_type = "manual" if args.manual else "cron"

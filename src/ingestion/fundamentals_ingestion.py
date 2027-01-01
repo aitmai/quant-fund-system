@@ -100,8 +100,15 @@ def upsert_fundamentals_rows(conn, rows):
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (ticker, report_date) DO UPDATE SET
                     filed_date = EXCLUDED.filed_date, roe = EXCLUDED.roe,
-                    ev_ebitda = EXCLUDED.ev_ebitda, fcf_yield = EXCLUDED.fcf_yield,
-                    debt_equity = EXCLUDED.debt_equity, earnings_variance = EXCLUDED.earnings_variance
+                    ev_ebitda = COALESCE(EXCLUDED.ev_ebitda, CASE WHEN fundamentals.filed_date = EXCLUDED.filed_date
+                                        THEN fundamentals.ev_ebitda END),
+                    fcf_yield = COALESCE(EXCLUDED.fcf_yield, CASE WHEN fundamentals.filed_date = EXCLUDED.filed_date
+                                        THEN fundamentals.fcf_yield END),
+                    debt_equity = EXCLUDED.debt_equity,
+                    earnings_variance = COALESCE(EXCLUDED.earnings_variance,
+                        CASE WHEN fundamentals.filed_date = EXCLUDED.filed_date THEN fundamentals.earnings_variance END)
+                WHERE fundamentals.filed_date <= fundamentals.report_date
+                   OR (EXCLUDED.filed_date > EXCLUDED.report_date AND EXCLUDED.filed_date <= fundamentals.filed_date)
                 """,
                 [
                     (r.ticker, r.report_date, r.filed_date, r.roe, r.ev_ebitda,

@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% from "_strategy.html" import description, timing with context %}
+{% block title %}{{ _("Strategy list") }} · {{ _("Quant Fund System") }}{% endblock %}
+{% block content %}
+<div class="page-header">
+  <h1>{{ _("Strategy list") }}</h1>
+  <a class="btn btn-primary" href="{{ url_for('gui.strategy_form') }}">＋ {{ _("New strategy") }}</a>
+</div>
+<div class="research card strategy-list">
+  {% if strategies %}
+  <table>
+    <thead>
+      <tr><th>{{ _("Strategy") }}</th><th>{{ _("Trading rules") }}</th><th>{{ _("Actions") }}</th></tr>
+    </thead>
+    <tbody>
+      {% for s in strategies %}
+      <tr id="strategy-{{ s.id }}">
+        <td>
+          <strong>{{ s.name }}</strong>
+          <p class="strategy-description">{{ description(s) }}</p>
+        </td>
+        <td>
+          {{ timing(s) }}
+          <p class="bt-note">{{ _("Rank") }} {{ s.pick_rank }} · {{ _("Allocation") }} {{ s.allocation_pct }}% · {{ _("Probability") }} ≥ {{ s.min_probability_pct }}%{% if s.trend_filter %} · {{ _("Trend filter") }}{% endif %}</p>
+        </td>
+        <td>
+          <div class="strategy-actions">
+            <a class="btn btn-sm" href="{{ url_for('gui.strategy_form', edit_id=s.id) }}">{{ _("Edit") }}</a>
+            <a class="btn btn-sm" href="{{ url_for('gui.backtest', strategy=s.id) }}">{{ _("Use in backtest") }} →</a>
+            {% if s.latest_run %}
+            <a class="bt-link" href="{{ url_for('gui.backtest_result', run_id=s.latest_run) }}">{{ _("Latest results") }}</a>
+            {% endif %}
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <div class="empty-state">{{ _("No strategies yet. Select New strategy to get started.") }}</div>
+  {% endif %}
+</div>
+{% endblock %}

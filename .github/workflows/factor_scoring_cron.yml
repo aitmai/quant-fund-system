@@ -1,19 +1,11 @@
-# Phase 2 factor scoring (DESIGN.md §3 Stage 2, §7).
-#
-# Switched from weekly (Sunday) to daily (weekdays) on 2026-07-15 — the
-# new daily-picks pipeline (Stage 3-5, top-10 buy list generated each
-# weekday evening) needs a same-day factor_scores row to rank against;
-# a Sunday-only score would leave every weekday's ranking run working
-# off up to 4-day-stale factors. Weekly backfill/validation (151/151
-# weeks, 0 failed, 2026-07-15) is done and this has been validated
-# against a live run, so enabling the schedule now.
+# Publish a standalone snapshot. Daily ML also saves its own factor inputs.
 name: daily-factor-scoring
 
 on:
   workflow_dispatch:
     inputs:
       score_date:
-        description: "Score as of this date (YYYY-MM-DD). Leave blank for today."
+        description: "Score as of this date (YYYY-MM-DD). Defaults to the most recent closed XNYS session."
         required: false
         type: string
   schedule:
@@ -40,10 +32,11 @@ jobs:
 
       - name: Run factor scoring
         env:
+          SCORE_DATE: ${{ github.event.inputs.score_date }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          if [ -n "${{ github.event.inputs.score_date }}" ]; then
-            python scripts/run_factor_scoring_cron.py --score-date "${{ github.event.inputs.score_date }}"
+          if [ -n "$SCORE_DATE" ]; then
+            python scripts/run_factor_scoring_cron.py --score-date "$SCORE_DATE"
           else
             python scripts/run_factor_scoring_cron.py
           fi

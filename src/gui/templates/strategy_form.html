@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% set heading = _("Edit strategy") if editing else _("New strategy") %}
+{% block title %}{{ heading }} · {{ _("Quant Fund System") }}{% endblock %}
+{% block content %}
+<div class="page-header">
+  <h1>{{ heading }}</h1>
+  <a class="btn" href="{{ url_for('gui.strategies') }}">← {{ _("Strategy list") }}</a>
+</div>
+<div class="research">
+  <form method="post" id="strategy-form" action="{{ url_for('gui.strategy_form', edit_id=editing.id) if editing else url_for('gui.strategy_form') }}">
+    <section class="card section">
+      <div class="field"><label for="name">{{ _("Strategy name") }}</label><input id="name" name="name" required maxlength="80" value="{{ fields.get('name','') }}"></div>
+      <div class="grid grid-2">
+        <div class="field"><label for="description_zh">{{ _("Chinese description") }}</label><textarea id="description_zh" lang="zh-CN" name="description_zh" rows="3" maxlength="800" required>{{ fields.get('description_zh') or fields.get('description') or '' }}</textarea></div>
+        <div class="field"><label for="description_en">{{ _("English description") }}</label><textarea id="description_en" lang="en" name="description_en" rows="3" maxlength="800" required>{{ fields.get('description_en') or '' }}</textarea></div>
+      </div>
+    </section>
+    <section class="card">
+      <h2>{{ _("Trading rules") }}</h2>
+      <div class="field"><label for="signal_rule">{{ _("Ranking signal") }}</label>
+        <select id="signal_rule" name="signal_rule">
+          {% for rule in ['previous_ml','confirmed_ml'] %}<option value="{{ rule }}" {% if fields.get('signal_rule') == rule %}selected{% endif %}>{{ rule|ui }}</option>{% endfor %}
+        </select>
+      </div>
+      {% macro auction(key, title, initial) %}
+        <div><label for="{{ key }}">{{ title }}</label><select id="{{ key }}" name="{{ key }}">
+          {% for phase in ['open','close'] %}<option value="{{ phase }}" {% if fields.get(key,initial) == phase %}selected{% endif %}>{{ phase|ui }}</option>{% endfor %}
+        </select></div>
+      {% endmacro %}
+      <div class="grid grid-3">
+        {{ auction('entry_time', _('Buy at'), 'open') }}
+        <div><label for="holding_days">{{ _("Trading days to exit") }}</label><input id="holding_days" name="holding_days" type="number" min="0" step="1" required value="{{ fields.get('holding_days',0) }}"></div>
+        {{ auction('exit_time', _('Sell at'), 'close') }}
+      </div>
+      <p class="bt-note">{{ _("Day 0 is the purchase session. Day 1 is the next trading session. Only open-to-close trades allow day 0.") }}</p>
+      <div class="grid grid-3">
+        <div><label for="pick_rank">{{ _("Rank to buy") }}</label><input id="pick_rank" name="pick_rank" type="number" min="1" max="100" required value="{{ fields.get('pick_rank',1) }}"></div>
+        <div><label for="allocation_pct">{{ _("Allocation (%)") }}</label><input id="allocation_pct" name="allocation_pct" type="number" step="0.01" min="0.01" max="100" required value="{{ fields.get('allocation_pct',100) }}"></div>
+        <div><label for="min_probability_pct">{{ _("Min. probability (%)") }}</label><input id="min_probability_pct" name="min_probability_pct" type="number" step="0.01" min="0" max="100" required value="{{ fields.get('min_probability_pct',0) }}"></div>
+      </div>
+      <label class="bt-check"><input type="checkbox" name="trend_filter" {% if fields.get('trend_filter') %}checked{% endif %}> {{ _("Require previous close above the 20-session moving average") }}</label>
+      <p class="bt-note">{{ _("One position at a time. New signals are ignored while invested. After an open exit, a close entry is allowed on the same day.") }}</p>
+      <p class="bt-note">{{ _("If the previous session has no matching rank, no new position is opened. Older rankings are never reused. Ties are broken by ticker.") }}</p>
+    </section>
+    <div class="bt-line">
+      <button class="btn btn-primary" type="submit">{{ _("Save strategy") }}</button>
+      <a class="btn" href="{{ url_for('gui.strategies') }}">{{ _("Cancel") }}</a>
+    </div>
+  </form>
+</div>
+<script>
+  const rules = document.getElementById('strategy-form').elements;
+  function updateMinimum() {
+    const sameDay = rules.entry_time.value === 'open' && rules.exit_time.value === 'close';
+    rules.holding_days.min = sameDay ? '0' : '1';
+    if (!sameDay && rules.holding_days.valueAsNumber === 0) rules.holding_days.value = '1';
+  }
+  rules.entry_time.addEventListener('change', updateMinimum);
+  rules.exit_time.addEventListener('change', updateMinimum);
+  updateMinimum();
+</script>
+{% endblock %}

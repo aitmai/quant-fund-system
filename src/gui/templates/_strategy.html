@@ -1,0 +1,8 @@
+{% macro description(s) -%}
+  {{ (s.description_zh if locale == "zh-CN" else s.description_en) or s.description or "" }}
+{%- endmacro %}
+
+{% macro timing(s) -%}
+  {{ s.signal_rule|default("previous_ml")|ui }} · <span class="trade-time">T {{ _("Buy at close") if s.entry_time == "close" else _("Buy at open") }}
+  → T+{{ s.holding_days|default(0) }} {{ _("Sell at open") if s.exit_time == "open" else _("Sell at close") }}</span>
+{%- endmacro %}

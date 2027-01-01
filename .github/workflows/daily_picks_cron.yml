@@ -17,28 +17,23 @@
 # elsewhere: the target is "some time in the evening after market
 # close," not a hard boundary, so an hour of drift doesn't matter.
 #
-# Deliberately workflow_dispatch-only for now, NOT scheduled — this
-# chains three modules that were only just built and validated once
-# each against real data (2026-07-15). Trigger manually a few times
-# across different days, confirm each stage's printed summary looks
-# sensible, then uncomment the `schedule:` block — same rollout pattern
-# every other newly-built cron in this repo has followed
-# (factor_scoring_cron.yml, hedge_sizing_cron.yml, etc.)
 name: daily-picks-pipeline
 
 on:
   workflow_dispatch:
     inputs:
       score_date:
-        description: "Run as of this date (YYYY-MM-DD). Leave blank for today."
+        description: "Run as of this date (YYYY-MM-DD). Defaults to the most recent closed XNYS session."
         required: false
         type: string
-   schedule:
-     - cron: "30 23 * * 1-5"   # 23:30 UTC, Mon-Fri = ~7:30pm EDT / ~6:30pm EST
+  schedule:
+    - cron: "30 23 * * 1-5"   # 23:30 UTC, Mon-Fri = ~7:30pm EDT / ~6:30pm EST
 
 jobs:
   generate-daily-picks:
     runs-on: ubuntu-latest
+    env:
+      SCORE_DATE: ${{ github.event.inputs.score_date }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,8 +49,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          if [ -n "${{ github.event.inputs.score_date }}" ]; then
-            python scripts/run_ml_ranking_cron.py --score-date "${{ github.event.inputs.score_date }}" --triggered-by github-actions
+          if [ -n "$SCORE_DATE" ]; then
+            python scripts/run_ml_ranking_cron.py --score-date "$SCORE_DATE" --triggered-by github-actions
           else
             python scripts/run_ml_ranking_cron.py --triggered-by github-actions
           fi
@@ -64,8 +59,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          if [ -n "${{ github.event.inputs.score_date }}" ]; then
-            python scripts/run_correlation_filter_cron.py --score-date "${{ github.event.inputs.score_date }}" --triggered-by github-actions
+          if [ -n "$SCORE_DATE" ]; then
+            python scripts/run_correlation_filter_cron.py --score-date "$SCORE_DATE" --triggered-by github-actions
           else
             python scripts/run_correlation_filter_cron.py --triggered-by github-actions
           fi
@@ -74,8 +69,8 @@ jobs:
         env:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
-          if [ -n "${{ github.event.inputs.score_date }}" ]; then
-            python scripts/run_risk_sizing_cron.py --score-date "${{ github.event.inputs.score_date }}" --triggered-by github-actions
+          if [ -n "$SCORE_DATE" ]; then
+            python scripts/run_risk_sizing_cron.py --score-date "$SCORE_DATE" --triggered-by github-actions
           else
             python scripts/run_risk_sizing_cron.py --triggered-by github-actions
           fi
