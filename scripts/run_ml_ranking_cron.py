@@ -7,13 +7,13 @@ sizing -> top 10 in daily_picks). Does NOT train anything — loads
 whatever model scripts/train_ml_ranking_model.py most recently
 persisted to ml_models, and scores today's active universe against it.
 
-Feature computation reuses src/scoring/monthly_features.py's
-fetch_monthly_features() with months_back=1 — the SAME trailing-month
-averaging the model was trained on, not that day's raw weekly z-score.
-This is deliberate and important: feeding the model something other
-than what it was trained on would be train/serve skew, and would
-silently produce meaningless probabilities with no error anywhere to
-catch it.
+Features come from src/scoring/monthly_features.py's
+fetch_trailing_month_features(): each ticker's mean factor scores over
+the month ending on the latest score date — the same one-month span a
+training row averages, on every day of the month. (It used to take the
+current CALENDAR month, which on the 1st trading day is a single day's
+scores: train/serve skew that raised no error. See
+trailing_month_features() for the details.)
 
 Usage:
     python scripts/run_ml_ranking_cron.py
@@ -33,7 +33,7 @@ load_dotenv()
 
 from src.db import get_connection
 from src.job_run import JobRun
-from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_monthly_features
+from src.scoring.monthly_features import FEATURE_COLUMNS, fetch_trailing_month_features
 
 
 def _load_latest_model(cur):
@@ -79,17 +79,14 @@ def main():
             model_version, pipeline = _load_latest_model(cur)
 
         with JobRun(conn, stage="ml_ranking", run_type="cron", triggered_by=args.triggered_by) as job:
-            features = fetch_monthly_features(conn, score_date, months_back=1)
-            # months_back=1 can return the trailing month AND the current
-            # partial month depending on where score_date falls — keep
-            # only the most recent month per ticker, so each ticker gets
-            # exactly one row scored (matches training grain: one row
-            # per ticker-month, not one row per ticker across two months).
+            # One row per ticker scored on the latest score date, averaged
+            # over the month ending on that date.
+            features = fetch_trailing_month_features(conn, score_date)
             if features.empty:
                 print(f"ERROR: no factor_scores found on/before {score_date} to build features from.", file=sys.stderr)
                 sys.exit(1)
-            latest_month = features["month"].max()
-            features = features[features["month"] == latest_month].copy()
+            window = f"{features['window_start'].iloc[0]} to {features['window_end'].iloc[0]}"
+            median_dates = int(features["n_score_dates"].median())
 
             X = features[FEATURE_COLUMNS]
             p_outperform = pipeline.predict_proba(X)[:, 1]
@@ -125,9 +122,15 @@ def main():
                              json.dumps(coefficients), "cron", job.run_id),
                         )
 
-            job.note(f"scored {len(features)} tickers using model {model_version} (features from month {latest_month})")
+            job.note(
+                f"scored {len(features)} tickers using model {model_version} "
+                f"(features {window}, median {median_dates} score dates per ticker)"
+            )
             top_10 = features.sort_values("p_outperform", ascending=False).head(10)
-            print(f"Scored {len(features)} tickers using model {model_version} (feature month: {latest_month})")
+            print(
+                f"Scored {len(features)} tickers using model {model_version} "
+                f"(features {window}, median {median_dates} score dates per ticker)"
+            )
             print("Top 10 by P(outperform):")
             for row in top_10.itertuples(index=False):
                 print(f"  {row.ticker:6s}  {row.p_outperform:.4f}")
