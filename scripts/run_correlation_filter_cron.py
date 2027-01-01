@@ -37,7 +37,10 @@ other phase addenda):
     than excluded — logged via job.note(), not silently skipped. A
     newly-listed or thinly-traded ticker shouldn't be penalized for
     something Stage 1/2 already let through; the sector cap still
-    applies to it regardless.
+    applies to it regardless. The same rule covers the other side of
+    each pair: nothing is excluded for resembling a holding or accepted
+    name it shares too little history with, so a real near-duplicate of
+    a new listing can get through until that history builds up.
   - "Currently held" for the correlation check means long-sleeve
     positions only (per DESIGN.md's own Stage 4 input: "Stage 3
     shortlist plus all currently held positions") — hedge-sleeve
@@ -52,6 +55,7 @@ Usage:
 import argparse
 import os
 import sys
+from collections import Counter
 from datetime import date, timedelta
 
 sys.path.insert(0, ".")
@@ -126,8 +130,8 @@ def _fetch_sectors(cur, tickers):
 def _fetch_returns_matrix(cur, tickers, as_of_date, window_days):
     """Wide DataFrame: index=date, columns=ticker, values=daily pct return,
     over the trailing window_days trading days ending on/before as_of_date.
-    Tickers with too little history end up as all-NaN columns — callers
-    check coverage before trusting a given ticker's correlations."""
+    A ticker with too little history keeps the few returns it has, NaN
+    elsewhere — callers check coverage before trusting its correlations."""
     if not tickers:
         return pd.DataFrame()
     lookback_start = as_of_date - timedelta(days=int(window_days * 1.6))  # generous calendar-day buffer for weekends/holidays
@@ -174,7 +178,13 @@ def main():
                 sectors = _fetch_sectors(cur, all_tickers)
                 returns = _fetch_returns_matrix(cur, all_tickers, score_date, CORRELATION_WINDOW_DAYS)
 
-            corr_matrix = returns.corr() if not returns.empty else pd.DataFrame()
+            # has_history below only checks the candidate. min_periods applies
+            # the same minimum to the name it's compared WITH: two returns
+            # always correlate at exactly +/-1.00, so without it one newly
+            # listed holding or accepted name excludes every later candidate.
+            min_shared_returns = MIN_CORRELATION_HISTORY_DAYS - 1  # N prices give N-1 returns
+            corr_matrix = returns.corr(min_periods=min_shared_returns) if not returns.empty else pd.DataFrame()
+            unchecked_against = Counter()  # ticker -> candidates that couldn't be compared with it
 
             # Running sector COUNT starts from what's actually held today —
             # a sector already concentrated in the real book should count
@@ -195,10 +205,11 @@ def main():
                 sector_cap_flag = False
 
                 compare_against = accepted + held_tickers
-                has_history = ticker in returns.columns and returns[ticker].notna().sum() >= MIN_CORRELATION_HISTORY_DAYS - 1
+                has_history = ticker in returns.columns and returns[ticker].notna().sum() >= min_shared_returns
                 if has_history and compare_against:
-                    correlations = corr_matrix.loc[ticker, [t for t in compare_against if t in corr_matrix.columns]].abs()
-                    if not correlations.empty and correlations.max() > CORRELATION_EXCLUSION_THRESHOLD:
+                    correlations = corr_matrix.loc[ticker].reindex(compare_against).abs()
+                    unchecked_against.update(set(correlations.index[correlations.isna()]))
+                    if correlations.max() > CORRELATION_EXCLUSION_THRESHOLD:  # False when every pair is NaN
                         correlation_flag = True
                         excluded_due_to = f"correlation ({correlations.idxmax()}, r={correlations.max():.2f})"
                 elif not has_history:
@@ -220,6 +231,9 @@ def main():
                     final_rank = None
 
                 results.append((ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank))
+
+            for other, count in unchecked_against.items():
+                job.note(f"{other}: too little shared price history, {count} candidate(s) not correlation-checked against it")
 
             with conn:
                 with conn.cursor() as cur:
