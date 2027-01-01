@@ -21,6 +21,7 @@ normalizing signs first would silently invert the factor's meaning.
 
 from typing import Dict, Set, Tuple
 
+import numpy as np
 import pandas as pd
 
 MOMENTUM_LOOKBACK_TRADING_DAYS = 252
@@ -49,7 +50,12 @@ def compute_momentum_and_lowvol(price_panel: pd.DataFrame) -> Tuple[Dict[str, fl
         if len(prices) >= MOMENTUM_MIN_ROWS:
             price_1mo_ago = prices[-MOMENTUM_SKIP_TRADING_DAYS - 1]
             price_12mo_ago = prices[-MOMENTUM_LOOKBACK_TRADING_DAYS - 1]
-            if price_12mo_ago > 0:
+            if (
+                np.isfinite(price_1mo_ago)
+                and np.isfinite(price_12mo_ago)
+                and price_1mo_ago > 0
+                and price_12mo_ago > 0
+            ):
                 momentum_raw[ticker] = (price_1mo_ago / price_12mo_ago) - 1
             else:
                 momentum_skipped.add(ticker)
@@ -58,9 +64,19 @@ def compute_momentum_and_lowvol(price_panel: pd.DataFrame) -> Tuple[Dict[str, fl
 
         if len(prices) >= LOWVOL_MIN_ROWS:
             recent = prices[-LOWVOL_MIN_ROWS:]
-            returns = (recent[1:] / recent[:-1]) - 1
-            std = returns.std(ddof=1)
-            lowvol_raw[ticker] = -float(std)
+            if np.any(~np.isfinite(recent)) or np.any(recent <= 0):
+                lowvol_skipped.add(ticker)
+            else:
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    returns = (recent[1:] / recent[:-1]) - 1
+                if np.any(~np.isfinite(returns)):
+                    lowvol_skipped.add(ticker)
+                else:
+                    std = returns.std(ddof=1)
+                    if not np.isfinite(std):
+                        lowvol_skipped.add(ticker)
+                    else:
+                        lowvol_raw[ticker] = -float(std)
         else:
             lowvol_skipped.add(ticker)
 
