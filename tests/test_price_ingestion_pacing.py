@@ -7,6 +7,11 @@ from src.providers.price_provider_base import AllProvidersUnavailableError, Pric
 
 
 class TestPriceIngestionPacing(unittest.TestCase):
+    def setUp(self):
+        backfill_start = patch("src.ingestion.price_ingestion.backfill_start", return_value=date(2023, 1, 1))
+        backfill_start.start()
+        self.addCleanup(backfill_start.stop)
+
     @patch("src.ingestion.price_ingestion.time.sleep")
     @patch("src.ingestion.price_ingestion.budget")
     @patch("src.ingestion.price_ingestion.fetch_with_fallback")

@@ -10,6 +10,7 @@ class TestYFinanceTimeout(unittest.TestCase):
     def test_passes_explicit_timeout_to_history_call(self, mock_ticker_cls):
         mock_df = MagicMock()
         mock_df.empty = False
+        mock_df.columns = ["Close", "Stock Splits"]
         mock_df.iterrows.return_value = iter([])
         mock_ticker_cls.return_value.history.return_value = mock_df
 

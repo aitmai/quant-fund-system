@@ -26,7 +26,13 @@ import sys
 from datetime import date
 from typing import List, Optional, Tuple
 
-from .price_provider_base import AllProvidersUnavailableError, PriceBar, PriceProvider, PriceProviderError
+from .price_provider_base import (
+    AllProvidersUnavailableError,
+    PriceBar,
+    PriceProvider,
+    PriceProviderError,
+    PricesNotReadyError,
+)
 from .tiingo_provider import TiingoProvider
 from .yfinance_provider import YFinanceProvider
 
@@ -112,6 +118,7 @@ def fetch_with_fallback(
 
     ordered_names = [n for n in (active_name, fallback_name) if n]
     last_error: Optional[PriceProviderError] = None
+    not_ready: Optional[PricesNotReadyError] = None
     any_name_actually_tried = False
 
     for name in ordered_names:
@@ -131,6 +138,11 @@ def fetch_with_fallback(
             bars = provider.fetch_history(ticker, start_date, end_date)
             _consecutive_failures[name] = 0
             return bars, name
+        except PricesNotReadyError as exc:
+            # The provider is working, so this says nothing about its health.
+            _consecutive_failures[name] = 0
+            not_ready = exc
+            print(f"INFO: provider '{name}' is not ready for {ticker}: {exc}", file=sys.stderr)
         except PriceProviderError as exc:
             last_error = exc
             _consecutive_failures[name] = _consecutive_failures.get(name, 0) + 1
@@ -174,6 +186,8 @@ def fetch_with_fallback(
             f"circuit-broken for the rest of this run."
         )
 
+    if not_ready:
+        raise not_ready
     if last_error:
         raise last_error
     raise PriceProviderError(

@@ -172,7 +172,9 @@ This validates rather than changes the ingestion design in this section — the 
 ### 6.1 Reference / Universe
 - **`universe`**: ticker, company_name, market_cap, avg_dollar_volume, exchange, sector, is_active, source (auto\|manual), added_date
 - **`universe_changes`**: ticker, change_type (added\|removed), change_date, source_index, detected_by (cron\|manual), reason
-- **`price_history`**: ticker, date, open, high, low, close, volume, adj_close
+- **`price_history`**: ticker, date, open, high, low, close, volume, adj_close, close_as_traded
+  - `close` is what the stock traded at that day; `adj_close` is adjusted for splits and dividends. Market cap uses `close`, returns use `adj_close`.
+- **`stock_splits`**: ticker, ex_date, ratio (new shares per old share)
 - **`fundamentals`**: ticker, report_date, filed_date, roe, ev_ebitda, fcf_yield, debt_equity, earnings_variance
   - `filed_date` is critical — used for point-in-time correctness in backtests (see §8.2).
 

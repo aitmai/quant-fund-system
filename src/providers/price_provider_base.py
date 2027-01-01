@@ -6,14 +6,26 @@ so ingestion code never branches on which one is active — that decision
 lives entirely in provider_factory.py, driven by ingestion_config.
 """
 
+import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import date
+from fractions import Fraction
 from typing import List, Optional
 
 
 @dataclass
 class PriceBar:
+    """One day of prices. Every provider must return the same thing:
+
+    open/high/low/close/volume: AS TRADED that day. Not adjusted for later
+        splits or for dividends. Use for market cap and dollar volume.
+    adj_close: adjusted for splits AND dividends. Use for returns, never
+        for market cap.
+    split_ratio: new shares per old share if a split took effect that day
+        (10 for 10-for-1, 0.2 for 1-for-5), otherwise None.
+    """
+
     ticker: str
     date: date
     open: Optional[float]
@@ -22,6 +34,27 @@ class PriceBar:
     close: Optional[float]
     adj_close: Optional[float]
     volume: Optional[int]
+    split_ratio: Optional[float] = None
+
+
+def share_split_ratio(reported) -> Optional[float]:
+    """The exact ratio if `reported` is a real share split, otherwise None.
+
+    Price feeds report spin-offs as "splits" too (GE 2024: 1.253, FedEx
+    2026: 1.241), because both move the price. A spin-off leaves the share
+    count alone, so it must not be applied to one. Real splits are ratios of
+    small whole numbers with 1 to 5 on one side (10:1, 3:2, 1:8). Small
+    stock dividends (e.g. 21:20) can't be told apart from spin-offs and
+    are left out, and so is a split on the same day as a spin-off, which the
+    feeds merge into one number (Honeywell 2026-06-29: 1:2 shown as 0.9535).
+    """
+    if not reported or not math.isfinite(reported) or reported <= 0:
+        return None
+    larger = max(reported, 1 / reported)
+    nearest = Fraction(larger).limit_denominator(5)
+    if nearest == 1 or abs(larger / float(nearest) - 1) > 0.0015:
+        return None
+    return float(nearest if reported > 1 else 1 / nearest)
 
 
 class PriceProviderError(Exception):
@@ -39,6 +72,12 @@ class PriceProviderError(Exception):
     def __init__(self, message: str, retryable: bool = True):
         super().__init__(message)
         self.retryable = retryable
+
+
+class PricesNotReadyError(PriceProviderError):
+    """The prices needed aren't usable yet but should be soon. Nothing is
+    wrong with the ticker, so callers keep what is stored and try again
+    later without counting a failure."""
 
 
 class AllProvidersUnavailableError(PriceProviderError):

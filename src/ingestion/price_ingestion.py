@@ -15,14 +15,23 @@ since they get a fresh ingestion_state row with no last_fetched_date.
 import os
 import sys
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from typing import Optional
+from zoneinfo import ZoneInfo
 
 from . import budget
-from ..providers.price_provider_base import AllProvidersUnavailableError, PriceProviderError
+from ..providers.price_provider_base import AllProvidersUnavailableError, PriceProviderError, PricesNotReadyError
 from ..providers.provider_factory import fetch_with_fallback
 
 DEFAULT_BACKFILL_YEARS = int(os.environ.get("PRICE_BACKFILL_YEARS", "3"))
 MAX_RETRY_COUNT = 3
+# Each fetch starts this many days early, only to look for splits. A split is
+# reported on one day's row, and may be added after that day's price was
+# fetched. Same API call, and older prices aren't rewritten.
+SPLIT_LOOKBACK_DAYS = 10
+# A provider that has had nothing new for this long isn't late: the ticker was
+# probably delisted or renamed. Longer than any run of market holidays.
+MAX_DAYS_WITHOUT_PRICES = 7
 # yfinance has no published rate limit, but hammering hundreds of tickers
 # back to back with zero pacing reliably trips Yahoo's throttling — it
 # comes back as an empty response body, which yfinance/json surfaces as
@@ -102,14 +111,41 @@ def upsert_price_bars(conn, bars):
         with conn.cursor() as cur:
             cur.executemany(
                 """
-                INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                INSERT INTO price_history (ticker, date, open, high, low, close, volume, adj_close, close_as_traded)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE)
                 ON CONFLICT (ticker, date) DO UPDATE SET
                     open = EXCLUDED.open, high = EXCLUDED.high, low = EXCLUDED.low,
-                    close = EXCLUDED.close, volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close
+                    close = EXCLUDED.close, volume = EXCLUDED.volume, adj_close = EXCLUDED.adj_close,
+                    close_as_traded = TRUE
                 """,
                 [(b.ticker, b.date, b.open, b.high, b.low, b.close, b.volume, b.adj_close) for b in bars],
             )
+
+
+def upsert_splits(conn, bars):
+    """Stores the splits found in `bars`. The two providers could date the
+    same split a day or two apart, and storing it twice would apply it
+    twice, so a repeat of the same ratio within a week is ignored."""
+    splits = [(b.ticker, b.date, b.split_ratio) for b in bars if b.split_ratio]
+    if not splits:
+        return
+    with conn:
+        with conn.cursor() as cur:
+            for ticker, ex_date, ratio in splits:
+                cur.execute(
+                    """
+                    INSERT INTO stock_splits (ticker, ex_date, ratio)
+                    SELECT %(ticker)s, %(ex_date)s, %(ratio)s
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM stock_splits
+                        WHERE ticker = %(ticker)s
+                          AND ABS(ratio / %(ratio)s - 1) < 0.001
+                          AND ABS(ex_date - %(ex_date)s) <= 7
+                    )
+                    ON CONFLICT (ticker, ex_date) DO UPDATE SET ratio = EXCLUDED.ratio
+                    """,
+                    {"ticker": ticker, "ex_date": ex_date, "ratio": ratio},
+                )
 
 
 def mark_success(conn, ticker: str, as_of: date, provider_name: str):
@@ -141,6 +177,43 @@ def mark_failure(conn, ticker: str, retry_count: int):
             )
 
 
+def mark_waiting(conn, ticker: str):
+    """Sends the ticker to the back of the queue: not a success, so it is
+    asked for again, and not a failure either."""
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE ingestion_state
+                SET fetch_status = 'pending', retry_count = 0, last_attempt_at = NOW()
+                WHERE ticker = %s AND data_type = 'price'
+                """,
+                (ticker,),
+            )
+
+
+def last_closed_day(now: Optional[datetime] = None) -> date:
+    """The last weekday whose trading session is over. During a session the
+    providers return a live price, which must not be stored as that day's
+    close. Holidays aren't known here, they just have no bar."""
+    now = now or datetime.now(ZoneInfo("America/New_York"))
+    day = now.date() if (now.hour, now.minute) >= (16, 15) else now.date() - timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
+
+
+def backfill_start(conn, ticker: str, today: date) -> date:
+    """The default window, or the oldest stored row if that is older, so that
+    downloading a ticker again never leaves some of its rows behind."""
+    default = today - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT MIN(date) FROM price_history WHERE ticker = %s", (ticker,))
+            oldest = cur.fetchone()[0]
+    return min(default, oldest) if oldest else default
+
+
 def run(conn, job=None) -> dict:
     """Process as many tickers as today's budget allows. Returns summary counts."""
     seed_new_tickers(conn)
@@ -161,8 +234,10 @@ def run(conn, job=None) -> dict:
 
     candidates = get_candidates(conn, tickers_remaining)
     today = date.today()
+    last_closed = last_closed_day()
     succeeded = 0
     failed = 0
+    waiting = 0
     consecutive_failures = 0
     stopped_early_reason = ""
 
@@ -170,18 +245,28 @@ def run(conn, job=None) -> dict:
         start_date = (
             last_fetched_date + timedelta(days=1)
             if last_fetched_date
-            else today - timedelta(days=365 * DEFAULT_BACKFILL_YEARS)
+            else backfill_start(conn, ticker, today)
         )
-        if start_date > today:
-            # Already caught up (e.g. ran twice same day) — nothing to do, mark complete.
-            mark_success(conn, ticker, today, "n/a")
+        if start_date > last_closed:
+            # Already caught up (weekend, or before the close) — nothing to do.
+            mark_success(conn, ticker, last_fetched_date, "n/a")
             consecutive_failures = 0
             continue
 
         try:
-            bars, provider_used = fetch_with_fallback(conn, ticker, start_date, today)
-            upsert_price_bars(conn, bars)
-            mark_success(conn, ticker, today, provider_used)
+            bars, provider_used = fetch_with_fallback(
+                conn, ticker, start_date - timedelta(days=SPLIT_LOOKBACK_DAYS), today
+            )
+            new_bars = [b for b in bars if start_date <= b.date <= last_closed and b.close is not None]
+            if not new_bars:
+                if (last_closed - start_date).days > MAX_DAYS_WITHOUT_PRICES:
+                    raise PriceProviderError(f"{provider_used} has no prices for {ticker} since {start_date}")
+                raise PricesNotReadyError(f"{provider_used} has no prices for {ticker} since {start_date} yet")
+            upsert_splits(conn, bars)
+            upsert_price_bars(conn, new_bars)
+            # The newest day received, not today: today's bar may not exist
+            # yet, and it would never be asked for again.
+            mark_success(conn, ticker, max(b.date for b in new_bars), provider_used)
             budget.record_usage(conn, "price", calls=1)
             succeeded += 1
             consecutive_failures = 0
@@ -201,6 +286,12 @@ def run(conn, job=None) -> dict:
             )
             print(f"WARNING: {stopped_early_reason}", file=sys.stderr)
             break
+        except PricesNotReadyError as exc:
+            print(f"INFO: {ticker} not updated: {exc}", file=sys.stderr)
+            mark_waiting(conn, ticker)
+            budget.record_usage(conn, "price", calls=1)
+            waiting += 1
+            consecutive_failures = 0
         except PriceProviderError as exc:
             print(f"ERROR: price fetch failed for {ticker}: {exc}", file=sys.stderr)
             mark_failure(conn, ticker, retry_count)
@@ -224,11 +315,12 @@ def run(conn, job=None) -> dict:
         "processed": succeeded + failed,
         "succeeded": succeeded,
         "failed": failed,
+        "waiting": waiting,
         "skipped_reason": "",
         "stopped_early_reason": stopped_early_reason,
     }
     if job:
-        job.note(f"processed={summary['processed']} succeeded={succeeded} failed={failed}")
+        job.note(f"processed={summary['processed']} succeeded={succeeded} failed={failed} waiting={waiting}")
         if stopped_early_reason:
             job.note(f"stopped_early: {stopped_early_reason}")
     return summary

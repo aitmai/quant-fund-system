@@ -416,8 +416,8 @@ class TestSECEdgarProvider(unittest.TestCase):
     def test_price_history_fetched_only_once_regardless_of_period_count(self, mock_fetch):
         # Prior implementation queried price_history once PER XBRL period
         # (60-100+ round trips for long filing histories) — this locks in
-        # that it's now exactly one query per ticker regardless of how
-        # many periods are being processed.
+        # that it's now exactly two queries per ticker (prices and splits)
+        # regardless of how many periods are being processed.
         net_income = [(f"{y}-01-01", f"{y}-12-31", 100) for y in range(2000, 2020)]  # 20 periods
         mock_fetch.return_value = _fake_company_facts(
             net_income=net_income,
@@ -430,7 +430,7 @@ class TestSECEdgarProvider(unittest.TestCase):
 
         self.provider.fetch_fundamentals("TEST", "0000320193", conn=conn)
 
-        self.assertEqual(cursor.fetchall.call_count, 1)
+        self.assertEqual(cursor.fetchall.call_count, 2)
 
     @patch("src.providers.sec_edgar_provider.print")
     @patch.object(SECEdgarProvider, "_fetch_company_facts")
@@ -602,7 +602,11 @@ class TestSECEdgarProvider(unittest.TestCase):
         conn = MagicMock()
         conn.cursor.side_effect = RuntimeError("connection is closed")
 
-        self.provider.fetch_fundamentals("TEST", "0000320193", conn=conn)
+        # Raises, so the caller keeps the stored ratios instead of
+        # overwriting them with NULL.
+        with self.assertRaises(PriceProviderError) as ctx:
+            self.provider.fetch_fundamentals("TEST", "0000320193", conn=conn)
+        self.assertTrue(ctx.exception.retryable)
 
         printed = " ".join(str(c) for c in mock_print.call_args_list)
         self.assertIn("database error", printed)
