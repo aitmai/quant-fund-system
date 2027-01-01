@@ -126,5 +126,7 @@ def build_monthly_dataset(conn, as_of_date: date, months_back: Optional[int] = N
     """
     features = fetch_monthly_features(conn, as_of_date, months_back)
     labels = fetch_monthly_labels(conn, as_of_date, months_back)
-    merged = features.merge(labels[["ticker", "month", "outperform_label"]], on=["ticker", "month"], how="inner")
+    merged = features.merge(
+        labels[["ticker", "month", "forward_return_pct", "outperform_label"]], on=["ticker", "month"], how="inner"
+    )
     return merged

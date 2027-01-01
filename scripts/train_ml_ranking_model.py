@@ -29,11 +29,10 @@ other phase addenda):
     under 75%), but it does mean a ticker with genuinely no momentum
     history gets treated as "average momentum" rather than "unknown" —
     revisit if a specific policy becomes a stated requirement.
-  - No train/test split or holdout evaluation yet — this prints basic
-    in-sample sanity metrics (accuracy, positive rate) only, matching
-    Phase 3's own milestone bar ("model trains without error and
-    produces a ranked shortlist that passes a basic sanity check").
-    Real backtested evaluation belongs to Phase 10 (Backtest Engine),
+  - Walk-forward out-of-sample evaluation (src/scoring/
+    walk_forward_eval.py) is reported next to the in-sample sanity
+    metrics, but it measures ranking quality only. There is no backtest
+    with trading costs yet; that belongs to Phase 10 (Backtest Engine),
     which DESIGN.md deliberately places last.
   - No multi-year survivorship-bias correction — same known limitation
     already documented in migrations/004_training_labels.sql, inherited
@@ -57,14 +56,15 @@ from dotenv import load_dotenv
 load_dotenv()
 
 import pandas as pd
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
 from src.db import get_connection
 from src.job_run import JobRun
 from src.scoring.monthly_features import FEATURE_COLUMNS, build_monthly_dataset
+from src.scoring.walk_forward_eval import (
+    build_ranking_pipeline,
+    format_walk_forward_summary,
+    walk_forward_evaluate,
+)
 
 TRAINING_WINDOW_MONTHS = 36
 MODEL_TYPE = "logistic_regression"
@@ -99,11 +99,7 @@ def main():
             X = dataset[FEATURE_COLUMNS]
             y = dataset["outperform_label"]
 
-            pipeline = Pipeline([
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler()),
-                ("classifier", LogisticRegression(max_iter=1000)),
-            ])
+            pipeline = build_ranking_pipeline()
             pipeline.fit(X, y)
 
             train_accuracy = pipeline.score(X, y)
@@ -113,6 +109,24 @@ def main():
             classifier = pipeline.named_steps["classifier"]
             coefficients = dict(zip(FEATURE_COLUMNS, classifier.coef_[0].tolist()))
             intercept = float(classifier.intercept_[0])
+
+            # Runs before the INSERT because its metrics go into ml_models.notes,
+            # so an error here also stops the model from being saved.
+            walk_forward = walk_forward_evaluate(dataset)
+            model_notes = f"train_accuracy={train_accuracy:.4f} positive_rate={positive_rate:.4f}"
+            for key, value in (
+                ("oos_mean_auc", walk_forward.mean_auc),
+                ("oos_volatility_only_auc", walk_forward.mean("auc", "volatility")),
+                ("oos_mean_top_decile_precision", walk_forward.mean("top_decile_precision")),
+                ("oos_mean_bottom_decile_share", walk_forward.mean("bottom_decile_share")),
+                ("oos_mean_excess_return_pct", walk_forward.mean("excess_return_pct")),
+                ("oos_mean_brier", walk_forward.mean("brier")),
+                ("oos_pooled_auc", walk_forward.pooled_auc),
+                ("oos_pooled_top_decile_precision", walk_forward.pooled_top_decile_precision),
+                ("oos_pooled_brier", walk_forward.pooled_brier),
+            ):
+                if value is not None:
+                    model_notes += f" {key}={value:.4f}"
 
             model_version = f"logreg-{as_of_date.isoformat()}-{uuid.uuid4().hex[:8]}"
             model_blob = pickle.dumps(pipeline)
@@ -133,14 +147,18 @@ def main():
                             json.dumps(FEATURE_COLUMNS), json.dumps(coefficients), intercept, len(dataset),
                             dataset["month"].min(), dataset["month"].max(), model_blob,
                             "manual", job.run_id,
-                            f"train_accuracy={train_accuracy:.4f} positive_rate={positive_rate:.4f}",
+                            model_notes,
                         ),
                     )
 
+            oos_auc_note = "" if walk_forward.mean_auc is None else (
+                f", oos_mean_auc={walk_forward.mean_auc:.4f}"
+                + ("" if walk_forward.pooled_auc is None else f", oos_pooled_auc={walk_forward.pooled_auc:.4f}")
+            )
             job.note(
                 f"trained on {len(dataset)} ticker-months "
                 f"({dataset['month'].min()} to {dataset['month'].max()}), "
-                f"train_accuracy={train_accuracy:.4f}"
+                f"train_accuracy={train_accuracy:.4f}{oos_auc_note}"
             )
 
             print(f"Trained model {model_version}")
@@ -151,6 +169,7 @@ def main():
             print(f"  predicted positive rate: {predicted_positive_rate:.4f}")
             print(f"  coefficients: {coefficients}")
             print(f"  intercept: {intercept:.4f}")
+            print(format_walk_forward_summary(walk_forward))
     finally:
         conn.close()
 
