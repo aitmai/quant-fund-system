@@ -40,7 +40,7 @@ class TestRunFactorScoring(unittest.TestCase):
             prices[-22] = 150.0 + offset
             return prices
 
-        dates = pd.date_range("2024-01-01", periods=300)
+        dates = pd.date_range(end="2026-07-13", periods=300)  # up to the score date
         price_panel = pd.concat([
             pd.DataFrame({"ticker": ["AAA"] * 300, "date": dates, "close": _sufficient_prices(0),
                           "adj_close": _sufficient_prices(0), "price": _sufficient_prices(0)}),
@@ -82,7 +82,7 @@ class TestRunFactorScoring(unittest.TestCase):
         prices = [1.0] * 300
         prices[-253] = 100.0
         prices[-22] = 150.0
-        dates = pd.date_range("2024-01-01", periods=300)
+        dates = pd.date_range(end="2026-07-13", periods=300)  # up to the score date
         mock_data_fetch.fetch_price_panel.return_value = pd.DataFrame({
             "ticker": ["AAA"] * 300, "date": dates, "close": prices, "adj_close": prices, "price": prices,
         })
@@ -134,6 +134,77 @@ class TestRunFactorScoring(unittest.TestCase):
         run_factor_scoring.run(conn, job=job, score_date=date(2026, 7, 13))
 
         job.note.assert_called_once()
+
+
+class TestStalePrices(unittest.TestCase):
+    """A ticker whose prices stopped updating must not be scored as current."""
+
+    SCORE_DATE = date(2026, 7, 13)
+
+    def _prices(self, ticker, daily_move, last_date):
+        # Alternating up/down moves: a different, known volatility per ticker.
+        dates = pd.bdate_range(end=last_date, periods=280)
+        prices = [100.0 * (1 + daily_move) ** (i % 2) + 0.01 * i for i in range(len(dates))]
+        return pd.DataFrame({"ticker": ticker, "date": dates, "close": prices, "adj_close": prices, "price": prices})
+
+    def _score(self, panels, job=None):
+        """Runs scoring and returns ({ticker: (momentum_z, lowvol_z)}, summary)."""
+        conn = MagicMock()
+        cursor = conn.cursor.return_value.__enter__.return_value
+        with patch("src.scoring.run_factor_scoring.data_fetch") as mock_data_fetch:
+            mock_data_fetch.fetch_active_universe.return_value = _fake_universe(
+                [(panel["ticker"].iloc[0], "Tech") for panel in panels]
+            )
+            mock_data_fetch.fetch_price_panel.return_value = pd.concat(panels)
+            mock_data_fetch.fetch_latest_fundamentals.return_value = pd.DataFrame(
+                columns=["ticker", "report_date", "filed_date", "roe", "ev_ebitda", "fcf_yield", "debt_equity", "earnings_variance"]
+            )
+            summary = run_factor_scoring.run(conn, job=job, score_date=self.SCORE_DATE)
+        rows = cursor.executemany.call_args[0][1]
+        return {row[0]: (row[2], row[5]) for row in rows}, summary
+
+    def _fresh_panels(self):
+        return [self._prices(t, move, self.SCORE_DATE) for t, move in (("AAA", 0.01), ("BBB", 0.02), ("CCC", 0.03))]
+
+    def test_stale_ticker_is_written_as_null(self):
+        stale = self._prices("OLD", 0.001, date(2026, 6, 19))
+
+        scores, _ = self._score(self._fresh_panels() + [stale])
+
+        self.assertEqual(scores["OLD"], (None, None))
+        self.assertIsNotNone(scores["AAA"][0])
+        self.assertIsNotNone(scores["AAA"][1])
+
+    def test_stale_ticker_does_not_move_its_sector_peers(self):
+        # Z-scores are sector-relative, so one bad input shifts everyone.
+        stale = self._prices("OLD", 0.001, date(2026, 6, 19))
+
+        without_stale, _ = self._score(self._fresh_panels())
+        with_stale, _ = self._score(self._fresh_panels() + [stale])
+
+        for ticker in ("AAA", "BBB", "CCC"):
+            self.assertAlmostEqual(with_stale[ticker][0], without_stale[ticker][0])
+            self.assertAlmostEqual(with_stale[ticker][1], without_stale[ticker][1])
+
+    def test_stale_tickers_are_reported(self):
+        job = MagicMock(run_type="manual", run_id="test-run-id")
+        stale = self._prices("OLD", 0.001, date(2026, 6, 19))
+
+        _, summary = self._score(self._fresh_panels() + [stale], job=job)
+
+        self.assertEqual(summary["stale_prices"], ["OLD"])
+        self.assertIn("stale_prices=1", job.note.call_args[0][0])
+
+    def test_inactive_tickers_are_not_reported_as_stale(self):
+        # price_history keeps names that left the index; old prices there
+        # are normal and would only bury the tickers that need attention.
+        removed = self._prices("GONE", 0.001, date(2026, 6, 19))
+        panels = self._fresh_panels()
+        panels[0] = pd.concat([panels[0], removed])  # in the panel, not in the universe
+
+        _, summary = self._score(panels)
+
+        self.assertEqual(summary["stale_prices"], [])
 
 
 if __name__ == "__main__":

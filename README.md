@@ -88,6 +88,11 @@ Two design calls made 2026-07-13 that DESIGN.md itself doesn't specify:
   imputes a neutral/zero score — an imputed "average" would tell Stage
   3's model something false about a ticker we genuinely have no data on.
 
+Outdated prices count as missing data. Momentum and low-vol are NULL for a
+ticker whose latest price is more than 7 days before the score date, or
+whose price window has too many missing sessions. The limits, and how they
+were chosen, are in `src/scoring/momentum_lowvol.py`.
+
 Every run prints a diagnostic: how many active tickers are missing each
 factor, against the total active universe — not buried in a warning.
 
