@@ -63,6 +63,7 @@ load_dotenv()
 from src.db import get_connection
 from src.hedge.volatility import daily_returns_pct, realized_volatility_annualized
 from src.job_run import JobRun
+from src.trading_session import latest_completed_session
 
 BASE_DOLLAR_AMOUNT = float(os.environ.get("RISK_SIZING_BASE_DOLLAR_AMOUNT", "1000"))
 TARGET_VOLATILITY = float(os.environ.get("RISK_SIZING_TARGET_VOLATILITY", "0.15"))  # DESIGN.md default, ~S&P 500 long-run vol
@@ -132,10 +133,10 @@ def _fetch_realized_vol(cur, ticker, as_of_date):
 
 def main():
     parser = argparse.ArgumentParser(description="Stage 5 risk-parity sizing (Phase 5).")
-    parser.add_argument("--score-date", help="Size candidates filtered as of this date, YYYY-MM-DD. Defaults to today.")
+    parser.add_argument("--score-date", help="Size candidates filtered as of this date, YYYY-MM-DD. Defaults to the last completed US session.")
     parser.add_argument("--triggered-by", default=None)
     args = parser.parse_args()
-    score_date = date.fromisoformat(args.score_date) if args.score_date else date.today()
+    score_date = date.fromisoformat(args.score_date) if args.score_date else latest_completed_session()
     trade_date = _next_trading_day(score_date)
 
     conn = get_connection()

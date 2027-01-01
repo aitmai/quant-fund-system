@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       score_date:
-        description: "Score as of this date (YYYY-MM-DD). Leave blank for today."
+        description: "Score as of this date (YYYY-MM-DD). Leave blank for the last completed US session."
         required: false
         type: string
   schedule:
