@@ -26,6 +26,8 @@ end to end.
 | `src/universe/` | Index constituent sources + diffing/upload/liquidity-filter logic |
 | `src/ingestion/` | Backfill-then-maintenance orchestration + daily/rolling-30-day budget tracking |
 | `src/scoring/` | Phase 2: bulk data fetch, momentum/low-vol/quality/value raw factors, sector-relative z-scoring |
+| `src/market_calendar.py` | US trading sessions and holidays: which daily bars should exist |
+| `.github/workflows/tests.yml` | Runs the test suite on every pull request |
 | `.github/workflows/hello_world.yml` | Runs the Phase 0 milestone on GitHub Actions |
 | `.github/workflows/keepalive.yml` | Monthly commit preventing GitHub's 60-day scheduled-workflow disable (fix #1) |
 | `.github/workflows/price_ingestion_cron.yml` | Daily price ingestion cron (scheduled — validated, provider fallback + request pacing in place) |
@@ -52,6 +54,29 @@ Default: `yfinance` (no API key needed). Switch to Tiingo by setting
 `TIINGO_API_KEY` and running:
 ```sql
 UPDATE ingestion_config SET active_provider = 'tiingo' WHERE data_type = 'price';
+```
+
+### Keeping price history complete
+
+- Only completed US sessions are stored, and `last_fetched_date` is the newest
+  bar actually stored. When the job runs doesn't matter.
+- A ticker with missing sessions, or whose prices were restated by a split or
+  dividend, has its whole history downloaded again on its next fetch. Nothing
+  to run by hand.
+- Factor scoring fails instead of scoring when under 95% of active tickers have
+  complete history (`PRICE_HEALTH_MIN_COMPLETE_SHARE`).
+
+Scores and labels computed while sessions were missing are not changed by the
+repair. To rebuild them once prices are complete, preview first, then apply:
+```bash
+python scripts/rebuild_after_price_repair.py --since 2026-08-01
+python scripts/rebuild_after_price_repair.py --since 2026-08-01 --apply
+```
+
+The default budget of 400 requests a day is below a ~500-ticker universe, so
+some tickers run a session behind. To keep them all current:
+```sql
+UPDATE ingestion_config SET daily_budget = 600 WHERE data_type = 'price';
 ```
 
 ## Fundamentals data provider
