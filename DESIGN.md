@@ -204,9 +204,10 @@ This validates rather than changes the ingestion design in this section — the 
 > **Design intent:** `daily_picks` (model recommendation) is intentionally kept separate from `trades` (what was actually executed) — this enables measuring signal-to-execution slippage as a diagnostic.
 
 ### 6.6 Corporate Actions (new — fix #8)
-- **`corporate_actions`**: ticker, action_date, action_type (merger\|spinoff\|delisting\|bankruptcy), resulting_ticker, cash_or_stock_terms (JSON), detected_by (cron\|manual)
+- **`corporate_actions`**: ticker, action_date, action_type (merger\|spinoff\|delisting\|bankruptcy\|split\|cash_dividend), resulting_ticker, cash_or_stock_terms (JSON), split_ratio, cash_per_share, detected_by (cron\|manual)
   - **Backtest rule:** when a simulated held position hits a corporate-action date, apply a deterministic resolution (merger → convert per historical terms; delisting/bankruptcy → mark to $0 or last traded price, log as realized loss) — prevents the backtest from silently dropping the position (which flatters returns) or crashing.
   - **Live rule:** flag any held position with an upcoming corporate action for **manual review** rather than fully automating resolution — deferred to manual handling until enough real-world cases accumulate to justify automation.
+  - **Splits and cash dividends** are the exception: they have one correct outcome, so `scripts/sync_corporate_actions.py` applies them automatically. Anything Yahoo reports as a split with an unusual ratio is treated as a spinoff and falls under the live rule above.
 
 ### 6.7 Operational / Audit
 - **`job_runs`**: run_id, stage, run_type (cron\|manual), triggered_by, start_time, end_time, status, error_message
