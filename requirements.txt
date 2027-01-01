@@ -21,6 +21,9 @@ scikit-learn==1.5.0
 scipy==1.13.1
 arch==7.0.0          # GARCH modeling for the hedge sleeve, DESIGN.md §3
 
+# Testing — tests/test_workflows.py parses .github/workflows/*.yml
+PyYAML==6.0.2
+
 # Supabase client — removed 2026-07-15: never actually imported anywhere in
 # the codebase (everything talks to Postgres directly via psycopg2 — see
 # src/db.py and .env.example). Its `realtime` sub-dependency pinned
