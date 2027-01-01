@@ -5,7 +5,16 @@ Daily Stage 4 — Correlation + Sector-Cap Filter — DESIGN.md §3 Stage 4,
 Takes Stage 3's ranked shortlist and drops any candidate that's either
 too correlated with something already accepted (a candidate ranked
 higher this run, OR an existing held long-sleeve position) or would
-push its GICS sector above the configured cap of total NAV.
+break one of two sector limits:
+
+  - Today's list: at most MAX_NAMES_PER_SECTOR accepted names per GICS
+    sector per run, so one sector can't dominate a day's picks. Existing
+    holdings don't count here. They used to, which capped the whole fund
+    at 3 names x 11 sectors = 33 stocks: once those were bought, every
+    later run rejected everything.
+  - The whole book: holdings plus today's accepted names in one sector
+    may not exceed SECTOR_CAP_PCT of total NAV, in dollars. This is the
+    cap DESIGN.md specifies.
 
 Processes candidates in P(outperform) rank order, greedily: the
 best-ranked candidate is checked first, and once accepted becomes part
@@ -15,29 +24,26 @@ other way around.
 
 KNOWN v1 LIMITATIONS (explicit open items, same pattern as this repo's
 other phase addenda):
-  - **Sector cap is count-based, not dollar-based, and this is a real
-    deviation from DESIGN.md's literal wording** ("reject a candidate
-    if adding it would push that GICS sector above a configured
-    ceiling of total NAV"). Found via a live run on 2026-07-15: a
-    dollar-based check needs a real per-candidate dollar size, and
-    Stage 5 (which computes that) hasn't run yet at this point in the
-    pipeline — approximating with a flat placeholder dollar amount
-    turned out to be mathematically toothless at this fund's NAV (even
-    50 candidates at $1,000 each is only 5% of a ~$1M NAV, nowhere near
-    a 15% cap, so the check could never fire). Instead: no more than
-    TARGET_SHORTLIST_SIZE * SECTOR_CAP_PCT names in the ACCEPTED
-    shortlist may share a sector — same 15% figure, applied to name-
-    count instead of dollars, which directly bounds "one sector
-    dominates the list" without depending on a Stage 5 number that
-    doesn't exist yet. Revisit once Stage 5 is live: a two-pass design
-    (rough-size candidates, THEN apply the real dollar-based cap) would
-    match DESIGN.md's literal spec more closely.
+  - The dollar cap uses a flat rough size per candidate
+    (CANDIDATE_DOLLARS), because Stage 5 computes the real size later.
+    Real sizes differ by a few hundred dollars, against a cap of about
+    $150,000 at a $1M NAV. One day's list can never reach that cap on
+    its own (50 x $1,000 is 5% of NAV), which is why holdings count
+    towards it and why the per-day name limit is still needed. While the
+    book is small, the name limit does the work.
+  - A stock already held is never bought again ("already_held"). It was
+    excluded before too, but only because its correlation with itself is
+    1.00. Held names still take up places in the Stage 3 shortlist, so
+    buying slows as the book grows. Adding to existing positions, or
+    ranking only names not yet held, are both strategy decisions that
+    DESIGN.md doesn't make, so neither is made here.
+  - A ticker with no sector in `universe` skips both sector limits.
   - A candidate with fewer than MIN_CORRELATION_HISTORY_DAYS of
     price_history is let through with correlation_flag=False rather
     than excluded — logged via job.note(), not silently skipped. A
     newly-listed or thinly-traded ticker shouldn't be penalized for
-    something Stage 1/2 already let through; the sector cap still
-    applies to it regardless.
+    something Stage 1/2 already let through; the sector limits still
+    apply to it regardless.
   - "Currently held" for the correlation check means long-sleeve
     positions only (per DESIGN.md's own Stage 4 input: "Stage 3
     shortlist plus all currently held positions") — hedge-sleeve
@@ -59,10 +65,10 @@ sys.path.insert(0, ".")
 from dotenv import load_dotenv
 load_dotenv()
 
-import numpy as np
 import pandas as pd
 
 from src.db import get_connection
+from src.filtering.shortlist_filter import filter_shortlist
 from src.job_run import JobRun
 
 STAGE3_SHORTLIST_SIZE = int(os.environ.get("STAGE3_SHORTLIST_SIZE", "50"))
@@ -70,8 +76,9 @@ CORRELATION_WINDOW_DAYS = int(os.environ.get("CORRELATION_WINDOW_DAYS", "60"))
 CORRELATION_EXCLUSION_THRESHOLD = float(os.environ.get("CORRELATION_EXCLUSION_THRESHOLD", "0.85"))
 SECTOR_CAP_PCT = float(os.environ.get("SECTOR_CAP_PCT", "0.15"))
 TARGET_SHORTLIST_SIZE = int(os.environ.get("TARGET_SHORTLIST_SIZE", "20"))  # DESIGN.md's stated Stage 4 output target (~10-20 names)
-MAX_NAMES_PER_SECTOR = max(1, round(TARGET_SHORTLIST_SIZE * SECTOR_CAP_PCT))
-MIN_CORRELATION_HISTORY_DAYS = 30  # below this, correlation isn't computed, sector cap still applies
+MAX_NAMES_PER_SECTOR = max(1, round(TARGET_SHORTLIST_SIZE * SECTOR_CAP_PCT))  # per day's list, not per book
+CANDIDATE_DOLLARS = float(os.environ.get("RISK_SIZING_BASE_DOLLAR_AMOUNT", "1000"))  # same variable Stage 5 sizes from
+MIN_CORRELATION_HISTORY_DAYS = 30  # below this, correlation isn't computed, sector limits still apply
 
 
 def _fetch_stage3_shortlist(cur, score_date, limit):
@@ -114,6 +121,20 @@ def _fetch_stage3_shortlist(cur, score_date, limit):
 def _fetch_held_long_positions(cur):
     cur.execute("SELECT ticker, market_value FROM positions WHERE sleeve = 'long'")
     return cur.fetchall()
+
+
+def _fetch_total_nav(cur, as_of_date):
+    """Latest snapshot NAV on or before as_of_date, or the initial capital
+    if there is no snapshot yet. None if the fund isn't set up."""
+    cur.execute(
+        "SELECT total_nav FROM portfolio_snapshots WHERE snapshot_date <= %s ORDER BY snapshot_date DESC LIMIT 1",
+        (as_of_date,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        cur.execute("SELECT initial_capital FROM fund_metadata WHERE id = 1")
+        row = cur.fetchone()
+    return float(row[0]) if row else None
 
 
 def _fetch_sectors(cur, tickers):
@@ -165,61 +186,34 @@ def main():
                     print(f"ERROR: no ml_rankings rows found for {score_date}. Run Stage 3 first.", file=sys.stderr)
                     sys.exit(1)
 
-                held = _fetch_held_long_positions(cur)
-                held_tickers = [t for t, _ in held]
+                held_values = {t: float(value) for t, value in _fetch_held_long_positions(cur)}
+                total_nav = _fetch_total_nav(cur, score_date)
+                if total_nav is None:
+                    if held_values:
+                        print("ERROR: positions exist but no NAV was found, so the sector cap can't be applied. "
+                              "Run scripts/init_fund_metadata.py first.", file=sys.stderr)
+                        sys.exit(1)
+                    job.note("no NAV yet, dollar sector cap not applied")
 
                 candidate_tickers = [t for t, _ in candidates]
-                all_tickers = list(set(candidate_tickers) | set(held_tickers))
+                all_tickers = list(set(candidate_tickers) | set(held_values))
 
                 sectors = _fetch_sectors(cur, all_tickers)
                 returns = _fetch_returns_matrix(cur, all_tickers, score_date, CORRELATION_WINDOW_DAYS)
 
-            corr_matrix = returns.corr() if not returns.empty else pd.DataFrame()
-
-            # Running sector COUNT starts from what's actually held today —
-            # a sector already concentrated in the real book should count
-            # against new candidates from the same sector, same as the
-            # dollar-based version DESIGN.md describes would.
-            sector_counts = {}
-            for t in held_tickers:
-                sector = sectors.get(t)
-                if sector:
-                    sector_counts[sector] = sector_counts.get(sector, 0) + 1
-
-            accepted = []
-            results = []  # (ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank)
-
-            for ticker, p_outperform in candidates:
-                excluded_due_to = None
-                correlation_flag = False
-                sector_cap_flag = False
-
-                compare_against = accepted + held_tickers
-                has_history = ticker in returns.columns and returns[ticker].notna().sum() >= MIN_CORRELATION_HISTORY_DAYS - 1
-                if has_history and compare_against:
-                    correlations = corr_matrix.loc[ticker, [t for t in compare_against if t in corr_matrix.columns]].abs()
-                    if not correlations.empty and correlations.max() > CORRELATION_EXCLUSION_THRESHOLD:
-                        correlation_flag = True
-                        excluded_due_to = f"correlation ({correlations.idxmax()}, r={correlations.max():.2f})"
-                elif not has_history:
-                    job.note(f"{ticker}: insufficient price history for correlation check, sector cap still applied")
-
-                sector = sectors.get(ticker)
-                if excluded_due_to is None and sector:
-                    current_count = sector_counts.get(sector, 0)
-                    if current_count + 1 > MAX_NAMES_PER_SECTOR:
-                        sector_cap_flag = True
-                        excluded_due_to = f"sector_cap ({sector}, would be {current_count + 1} names > max {MAX_NAMES_PER_SECTOR})"
-
-                if excluded_due_to is None:
-                    accepted.append(ticker)
-                    if sector:
-                        sector_counts[sector] = sector_counts.get(sector, 0) + 1
-                    final_rank = len(accepted)
-                else:
-                    final_rank = None
-
-                results.append((ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank))
+            decisions = filter_shortlist(
+                candidates, held_values, sectors, returns,
+                max_names_per_sector=MAX_NAMES_PER_SECTOR,
+                max_sector_dollars=None if total_nav is None else total_nav * SECTOR_CAP_PCT,
+                candidate_dollars=CANDIDATE_DOLLARS,
+                correlation_threshold=CORRELATION_EXCLUSION_THRESHOLD,
+                min_history_days=MIN_CORRELATION_HISTORY_DAYS,
+            )
+            for d in decisions:
+                if not d.has_history and d.ticker not in held_values:
+                    job.note(f"{d.ticker}: insufficient price history for correlation check, sector limits still applied")
+            accepted = [d for d in decisions if d.final_rank is not None]
+            excluded = [d for d in decisions if d.final_rank is None]
 
             with conn:
                 with conn.cursor() as cur:
@@ -228,7 +222,7 @@ def main():
                     # run_ml_ranking_cron.py's insert loop; see that
                     # script's comment for the full story.
                     cur.execute("DELETE FROM correlation_filtered_shortlist WHERE score_date = %s", (score_date,))
-                    for ticker, correlation_flag, sector_cap_flag, excluded_due_to, final_rank in results:
+                    for d in decisions:
                         cur.execute(
                             """
                             INSERT INTO correlation_filtered_shortlist
@@ -241,22 +235,19 @@ def main():
                                     excluded_due_to = EXCLUDED.excluded_due_to,
                                     final_rank = EXCLUDED.final_rank
                             """,
-                            (ticker, score_date, correlation_flag, sector_cap_flag, excluded_due_to,
-                             final_rank, "cron", job.run_id),
+                            (d.ticker, score_date, d.correlation_flag, d.sector_cap_flag, d.excluded_due_to,
+                             d.final_rank, "cron", job.run_id),
                         )
 
             job.note(f"{len(accepted)}/{len(candidates)} candidates passed the filter")
             print(f"Filtered {len(candidates)} Stage 3 candidates -> {len(accepted)} passed")
             print("Accepted, in rank order:")
-            for ticker, _, _, _, final_rank in sorted(
-                (r for r in results if r[4] is not None), key=lambda r: r[4]
-            ):
-                print(f"  {final_rank:2d}. {ticker}")
-            excluded = [r for r in results if r[4] is None]
+            for d in accepted:
+                print(f"  {d.final_rank:2d}. {d.ticker}")
             if excluded:
                 print("Excluded:")
-                for ticker, _, _, excluded_due_to, _ in excluded:
-                    print(f"  {ticker:6s}  {excluded_due_to}")
+                for d in excluded:
+                    print(f"  {d.ticker:6s}  {d.excluded_due_to}")
     finally:
         conn.close()
 
