@@ -91,6 +91,14 @@ Two design calls made 2026-07-13 that DESIGN.md itself doesn't specify:
 Every run prints a diagnostic: how many active tickers are missing each
 factor, against the total active universe — not buried in a warning.
 
+Stage 3 ranking model evaluation lives in `src/scoring/evaluation.py`.
+Each retrain runs a purged walk-forward check: for every test month the
+pipeline is refitted on earlier months only, with a one-month embargo so
+the 21-trading-day label window cannot leak into the test month. It
+reports ROC-AUC and precision in the predicted top decile against the
+base rate. This measures out-of-sample ranking quality only. It is not
+a backtest and includes no trading costs or slippage.
+
 **Known gap, flagged not silently decided:** DESIGN.md specifies Quality
 as "ROE, margin stability, debt/equity," but the `fundamentals` table
 (built in Phase 1) has no margin-history column. `earnings_variance`
