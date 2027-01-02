@@ -100,6 +100,13 @@ metric. Also, `factor_scores.decile_rank` is left NULL: DESIGN.md's
 fix #5 removed the fixed-weight composite this column was presumably
 built around, and no per-factor decile meaning is specified anywhere.
 
+## Label study (research only)
+
+`python scripts/evaluate_label_basis.py` compares the Stage 3 label with a
+volatility-adjusted one on free Yahoo prices, with no database needed. The
+definitions and limits are at the top of `src/scoring/label_study.py`. It is
+exploratory, uses two of the four factors, and does not change the live model.
+
 ## Build sequence
 
 This scaffold covers **Phase 0, Phase 1, and Phase 2** (DESIGN.md §13). Phases 3–11 —
